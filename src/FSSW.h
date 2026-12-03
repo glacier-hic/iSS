@@ -147,8 +147,11 @@ class FSSW {
     int deltaf_coeff_NEOSBQS_table_length_e_;
     int deltaf_coeff_NEOSBQS_table_length_nB_;
     double deltaf_coeff_NEOSBQS_table_de_;
-    std::vector<std::vector<double>> deltaf_coeff_22mom_NEOSBQS_tb_;
-    std::vector<std::vector<double>> deltaf_coeff_CE_NEOSBQS_tb_;
+    // read once per process and shared by every FSSW (load_*_NEOSBQS_table)
+    std::shared_ptr<const std::vector<std::vector<double>>>
+        deltaf_coeff_22mom_NEOSBQS_tb_;
+    std::shared_ptr<const std::vector<std::vector<double>>>
+        deltaf_coeff_CE_NEOSBQS_tb_;
 
     // arrays to speed up computing particle yield
     double sf_dx, sf_x_min, sf_x_max;

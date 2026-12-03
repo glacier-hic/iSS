@@ -23,6 +23,9 @@
 #include "readindata.h"
 #include "FSSW.h"
 #include <atomic>
+#include <map>
+#include <memory>
+#include <mutex>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -43,6 +46,43 @@ using std::ofstream;
 using std::ifstream;
 using std::setw;
 using iSS_data::hbarC;
+
+
+namespace {
+// The NEoS-BQS delta f coefficient tables (text, 200 x 200 rows) are read once
+// per process: iSS builds a new FSSW for every surface it samples (every event,
+// and every further pass of an oversampled event), and parsing a table took
+// ~65 ms each time. The cached table holds the numbers as read before.
+std::mutex deltaf_table_cache_mutex;
+
+//! the table of `filename`: a header line, then n_rows rows of n_cols numbers;
+//! nullptr if the file cannot be opened
+std::shared_ptr<const std::vector<std::vector<double>>> cached_deltaf_table(
+        const std::string &filename, int n_rows, int n_cols) {
+    using Table2D = std::vector<std::vector<double>>;
+    static std::map<std::string, std::shared_ptr<const Table2D>> cache;
+    std::lock_guard<std::mutex> lock(deltaf_table_cache_mutex);
+    const std::string key = filename + "#" + std::to_string(n_rows) + "x"
+                            + std::to_string(n_cols);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    std::ifstream table(filename.c_str());
+    if (!table) return nullptr;
+    std::string dummy;
+    std::getline(table, dummy);  // header
+    auto tb = std::make_shared<Table2D>();
+    tb->reserve(static_cast<size_t>(n_rows));
+    for (int i = 0; i < n_rows; i++) {
+        std::vector<double> temp(n_cols, 0);
+        for (int k = 0; k < n_cols; k++) {
+            table >> temp[k];
+        }
+        tb->push_back(temp);
+    }
+    cache[key] = tb;
+    return tb;
+}
+}  // namespace
 
 
 //***************************************************************************
@@ -2117,34 +2157,21 @@ void FSSW::load_CE_deltaf_NEOSBQS_table(string filepath) {
     }
     std::stringstream filename;
     filename << filepath << folder_name << "/NEoSBQS_CE_deltafCoeff.dat";
-    ifstream NEoS_table(filename.str().c_str());
-    if (!NEoS_table) {
-        messager_ << "Can not found file: " << filename.str();
-        messager_.flush("error");
-        exit(1);
-    }
-
     // define table size
     deltaf_coeff_NEOSBQS_table_length_e_ = 200;
     deltaf_coeff_NEOSBQS_table_length_nB_ = 200;
 
-    string dummy;
-    // read header
-    std::getline(NEoS_table, dummy);
-
-    // load 2D table
-    for (int i = 0; i < deltaf_coeff_NEOSBQS_table_length_e_; i++) {
-        for (int j = 0; j < deltaf_coeff_NEOSBQS_table_length_nB_; j++) {
-            std::vector<double> temp(5, 0);
-            for (int k = 0; k < 5; k++) {
-                NEoS_table >> temp[k];
-            }
-            deltaf_coeff_CE_NEOSBQS_tb_.push_back(temp);
-        }
+    // load 2D table (once per process)
+    deltaf_coeff_CE_NEOSBQS_tb_ = cached_deltaf_table(
+        filename.str(), deltaf_coeff_NEOSBQS_table_length_e_
+                        *deltaf_coeff_NEOSBQS_table_length_nB_, 5);
+    if (!deltaf_coeff_CE_NEOSBQS_tb_) {
+        messager_ << "Can not found file: " << filename.str();
+        messager_.flush("error");
+        exit(1);
     }
-    deltaf_coeff_NEOSBQS_table_de_ = (  deltaf_coeff_CE_NEOSBQS_tb_[200][0]
-                                      - deltaf_coeff_CE_NEOSBQS_tb_[0][0]);
-    NEoS_table.close();
+    deltaf_coeff_NEOSBQS_table_de_ = (  (*deltaf_coeff_CE_NEOSBQS_tb_)[200][0]
+                                      - (*deltaf_coeff_CE_NEOSBQS_tb_)[0][0]);
 }
 
 
@@ -2155,34 +2182,21 @@ void FSSW::load_22mom_deltaf_NEOSBQS_table(string filepath) {
     }
     std::stringstream filename;
     filename << filepath << folder_name << "/NEoSBQS_22mom_deltafCoeff.dat";
-    ifstream NEoS_table(filename.str().c_str());
-    if (!NEoS_table) {
-        messager_ << "Can not found file: " << filename.str();
-        messager_.flush("error");
-        exit(1);
-    }
-
     // define table size
     deltaf_coeff_NEOSBQS_table_length_e_ = 200;
     deltaf_coeff_NEOSBQS_table_length_nB_ = 200;
 
-    string dummy;
-    // read header
-    std::getline(NEoS_table, dummy);
-
-    // load 2D table
-    for (int i = 0; i < deltaf_coeff_NEOSBQS_table_length_e_; i++) {
-        for (int j = 0; j < deltaf_coeff_NEOSBQS_table_length_nB_; j++) {
-            std::vector<double> temp(8, 0);
-            for (int k = 0; k < 8; k++) {
-                NEoS_table >> temp[k];
-            }
-            deltaf_coeff_22mom_NEOSBQS_tb_.push_back(temp);
-        }
+    // load 2D table (once per process)
+    deltaf_coeff_22mom_NEOSBQS_tb_ = cached_deltaf_table(
+        filename.str(), deltaf_coeff_NEOSBQS_table_length_e_
+                        *deltaf_coeff_NEOSBQS_table_length_nB_, 8);
+    if (!deltaf_coeff_22mom_NEOSBQS_tb_) {
+        messager_ << "Can not found file: " << filename.str();
+        messager_.flush("error");
+        exit(1);
     }
-    deltaf_coeff_NEOSBQS_table_de_ = (  deltaf_coeff_22mom_NEOSBQS_tb_[200][0]
-                                      - deltaf_coeff_22mom_NEOSBQS_tb_[0][0]);
-    NEoS_table.close();
+    deltaf_coeff_NEOSBQS_table_de_ = (  (*deltaf_coeff_22mom_NEOSBQS_tb_)[200][0]
+                                      - (*deltaf_coeff_22mom_NEOSBQS_tb_)[0][0]);
 }
 
 
@@ -2242,40 +2256,41 @@ void FSSW::getbulkvisCoefficients(const double Tdec, const double mu_B,
 
 void FSSW::getCENEOSBQSCoefficients(const double Edec, const double nB,
                                     std::vector<double> &visCoefficients) {
+    const std::vector<std::vector<double>> &tb = *deltaf_coeff_CE_NEOSBQS_tb_;
     visCoefficients.resize(3, 0.);
-    int idx_e = static_cast<int>((Edec - deltaf_coeff_CE_NEOSBQS_tb_[0][0])
+    int idx_e = static_cast<int>((Edec - tb[0][0])
                                  /deltaf_coeff_NEOSBQS_table_de_);
     // avoid overflow and underflow
     idx_e = std::max(
         0, std::min(deltaf_coeff_NEOSBQS_table_length_e_ - 2, idx_e));
     int Ne1 = idx_e*deltaf_coeff_NEOSBQS_table_length_e_;
     int Ne2 = (idx_e+1)*deltaf_coeff_NEOSBQS_table_length_e_;
-    double e_frac = ((Edec - deltaf_coeff_CE_NEOSBQS_tb_[Ne1][0])
+    double e_frac = ((Edec - tb[Ne1][0])
                      /deltaf_coeff_NEOSBQS_table_de_);
 
-    double dnB1 = deltaf_coeff_CE_NEOSBQS_tb_[Ne1+1][1];
-    double dnB2 = deltaf_coeff_CE_NEOSBQS_tb_[Ne2+1][1];
+    double dnB1 = tb[Ne1+1][1];
+    double dnB2 = tb[Ne2+1][1];
     int idx_nB1 = static_cast<int>((nB)/dnB1);
     int idx_nB2 = static_cast<int>((nB)/dnB2);
     // avoid overflow and underflow
     idx_nB1 = std::min(deltaf_coeff_NEOSBQS_table_length_nB_ - 2, idx_nB1);
     idx_nB2 = std::min(deltaf_coeff_NEOSBQS_table_length_nB_ - 2, idx_nB2);
     double nB_frac1 = std::min(
-            1., (nB - deltaf_coeff_CE_NEOSBQS_tb_[Ne1+idx_nB1][1])/dnB1);
+            1., (nB - tb[Ne1+idx_nB1][1])/dnB1);
     double nB_frac2 = std::min(
-            1., (nB - deltaf_coeff_CE_NEOSBQS_tb_[Ne2+idx_nB2][1])/dnB2);
+            1., (nB - tb[Ne2+idx_nB2][1])/dnB2);
 
     // check
     //cout << "ed = " << Edec
-    //     << ", e0 = " << deltaf_coeff_CE_NEOSBQS_tb_[Ne1][0]
-    //     << ", e1 = " << deltaf_coeff_CE_NEOSBQS_tb_[Ne2][0]
+    //     << ", e0 = " << tb[Ne1][0]
+    //     << ", e1 = " << tb[Ne2][0]
     //     << ", efrac = " << e_frac
     //     << ", nB = " << nB
-    //     << ", nB1_0 = " << deltaf_coeff_CE_NEOSBQS_tb_[Ne1+idx_nB1][1]
-    //     << ", nB1_1 = " << deltaf_coeff_CE_NEOSBQS_tb_[Ne1+idx_nB1+1][1]
+    //     << ", nB1_0 = " << tb[Ne1+idx_nB1][1]
+    //     << ", nB1_1 = " << tb[Ne1+idx_nB1+1][1]
     //     << ", nB_frac1 = " << nB_frac1
-    //     << ", nB2_0 = " << deltaf_coeff_CE_NEOSBQS_tb_[Ne2+idx_nB2][1]
-    //     << ", nB2_1 = " << deltaf_coeff_CE_NEOSBQS_tb_[Ne2+idx_nB2+1][1]
+    //     << ", nB2_0 = " << tb[Ne2+idx_nB2][1]
+    //     << ", nB2_1 = " << tb[Ne2+idx_nB2+1][1]
     //     << ", nB_frac2 = " << nB_frac2
     //     << endl;
 
@@ -2283,11 +2298,11 @@ void FSSW::getCENEOSBQSCoefficients(const double Edec, const double nB,
     for (int i = 2; i < 5; i++) {
         // c2_hat, zeta_hat, eta_hat
         double temp1 = (
-              deltaf_coeff_CE_NEOSBQS_tb_[Ne1+idx_nB1  ][i]*(1 - nB_frac1)
-            + deltaf_coeff_CE_NEOSBQS_tb_[Ne1+idx_nB1+1][i]*nB_frac1);
+              tb[Ne1+idx_nB1  ][i]*(1 - nB_frac1)
+            + tb[Ne1+idx_nB1+1][i]*nB_frac1);
         double temp2 = (
-              deltaf_coeff_CE_NEOSBQS_tb_[Ne2+idx_nB2  ][i]*(1 - nB_frac2)
-            + deltaf_coeff_CE_NEOSBQS_tb_[Ne2+idx_nB2+1][i]*nB_frac2);
+              tb[Ne2+idx_nB2  ][i]*(1 - nB_frac2)
+            + tb[Ne2+idx_nB2+1][i]*nB_frac2);
 
         interpCoeff[i-2] = temp1*(1. - e_frac) + temp2*e_frac;
     }
@@ -2299,51 +2314,52 @@ void FSSW::getCENEOSBQSCoefficients(const double Edec, const double nB,
 
 void FSSW::get22momNEOSBQSCoefficients(const double Edec, const double nB,
                                        std::vector<double> &visCoefficients) {
+    const std::vector<std::vector<double>> &tb = *deltaf_coeff_22mom_NEOSBQS_tb_;
     visCoefficients.resize(6, 0.);
-    int idx_e = static_cast<int>((Edec - deltaf_coeff_22mom_NEOSBQS_tb_[0][0])
+    int idx_e = static_cast<int>((Edec - tb[0][0])
                                  /deltaf_coeff_NEOSBQS_table_de_);
     // avoid overflow and underflow
     idx_e = std::max(
         0, std::min(deltaf_coeff_NEOSBQS_table_length_e_ - 2, idx_e));
     int Ne1 = idx_e*deltaf_coeff_NEOSBQS_table_length_e_;
     int Ne2 = (idx_e+1)*deltaf_coeff_NEOSBQS_table_length_e_;
-    double e_frac = ((Edec - deltaf_coeff_22mom_NEOSBQS_tb_[Ne1][0])
+    double e_frac = ((Edec - tb[Ne1][0])
                      /deltaf_coeff_NEOSBQS_table_de_);
 
-    double dnB1 = deltaf_coeff_22mom_NEOSBQS_tb_[Ne1+1][1];
-    double dnB2 = deltaf_coeff_22mom_NEOSBQS_tb_[Ne2+1][1];
+    double dnB1 = tb[Ne1+1][1];
+    double dnB2 = tb[Ne2+1][1];
     int idx_nB1 = static_cast<int>((nB)/dnB1);
     int idx_nB2 = static_cast<int>((nB)/dnB2);
     // avoid overflow and underflow
     idx_nB1 = std::min(deltaf_coeff_NEOSBQS_table_length_nB_ - 2, idx_nB1);
     idx_nB2 = std::min(deltaf_coeff_NEOSBQS_table_length_nB_ - 2, idx_nB2);
     double nB_frac1 = std::min(
-            1., (nB - deltaf_coeff_22mom_NEOSBQS_tb_[Ne1+idx_nB1][1])/dnB1);
+            1., (nB - tb[Ne1+idx_nB1][1])/dnB1);
     double nB_frac2 = std::min(
-            1., (nB - deltaf_coeff_22mom_NEOSBQS_tb_[Ne2+idx_nB2][1])/dnB2);
+            1., (nB - tb[Ne2+idx_nB2][1])/dnB2);
 
     // check
     //cout << "ed = " << Edec
-    //     << ", e0 = " << deltaf_coeff_22mom_NEOSBQS_tb_[Ne1][0]
-    //     << ", e1 = " << deltaf_coeff_22mom_NEOSBQS_tb_[Ne2][0]
+    //     << ", e0 = " << tb[Ne1][0]
+    //     << ", e1 = " << tb[Ne2][0]
     //     << ", efrac = " << e_frac
     //     << ", nB = " << nB
-    //     << ", nB1_0 = " << deltaf_coeff_22mom_NEOSBQS_tb_[Ne1+idx_nB1][1]
-    //     << ", nB1_1 = " << deltaf_coeff_22mom_NEOSBQS_tb_[Ne1+idx_nB1+1][1]
+    //     << ", nB1_0 = " << tb[Ne1+idx_nB1][1]
+    //     << ", nB1_1 = " << tb[Ne1+idx_nB1+1][1]
     //     << ", nB_frac1 = " << nB_frac1
-    //     << ", nB2_0 = " << deltaf_coeff_22mom_NEOSBQS_tb_[Ne2+idx_nB2][1]
-    //     << ", nB2_1 = " << deltaf_coeff_22mom_NEOSBQS_tb_[Ne2+idx_nB2+1][1]
+    //     << ", nB2_0 = " << tb[Ne2+idx_nB2][1]
+    //     << ", nB2_1 = " << tb[Ne2+idx_nB2+1][1]
     //     << ", nB_frac2 = " << nB_frac2
     //     << endl;
 
     std::vector<double> interpCoeff(6, 0);
     for (int i = 2; i < 8; i++) {
         double temp1 = (
-              deltaf_coeff_22mom_NEOSBQS_tb_[Ne1+idx_nB1  ][i]*(1 - nB_frac1)
-            + deltaf_coeff_22mom_NEOSBQS_tb_[Ne1+idx_nB1+1][i]*nB_frac1);
+              tb[Ne1+idx_nB1  ][i]*(1 - nB_frac1)
+            + tb[Ne1+idx_nB1+1][i]*nB_frac1);
         double temp2 = (
-              deltaf_coeff_22mom_NEOSBQS_tb_[Ne2+idx_nB2  ][i]*(1 - nB_frac2)
-            + deltaf_coeff_22mom_NEOSBQS_tb_[Ne2+idx_nB2+1][i]*nB_frac2);
+              tb[Ne2+idx_nB2  ][i]*(1 - nB_frac2)
+            + tb[Ne2+idx_nB2+1][i]*nB_frac2);
 
         interpCoeff[i-2] = temp1*(1. - e_frac) + temp2*e_frac;
     }
