@@ -120,6 +120,8 @@ EmissionFunctionArray::EmissionFunctionArray(
     if (flag_perform_decays == 1) {
         decayer_ptr = new particle_decay(ran_gen_ptr, afterburner_type_,
                                          table_path_);
+        decayer_ptr->set_decay_vertex_at_production(
+                paraRdr->getVal("decay_vertex_at_production", 0) != 0);
     }
 
     // allocate internal buffer

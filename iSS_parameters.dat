@@ -41,6 +41,10 @@ decay_smash_list = 0         # 1: decay the SMASH list (EOS 91) too, for runs
                              # without SMASH (0: left to SMASH)
 keep_primaries = 0           # N > 0: also keep the undecayed hadrons of the
                              # first N samples (MC_sampling = 4)
+decay_vertex_at_production = 0  # 1: decay products start at their primary's
+                             # production point (t, x, y, z), not at the decay
+                             # vertex; the momenta are unchanged (e.g. to weight
+                             # hadrons by the eta_s of their emitting cell)
 perform_checks = 0           # perform tests for particle samples
 include_spectators = 0       # include spectators (filename: spectators.dat)
 

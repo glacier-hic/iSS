@@ -494,6 +494,7 @@ void particle_decay::perform_two_body_decay(iSS_Hadron *mother,
         double tau0 = mother->E/(M_sampled)*1./(M_width);
         life_time = -tau0*log(ran_gen_ptr->rand_uniform())*0.19733;  // convert to fm
     }
+    if (vertex_at_production_) life_time = 0.;
 
     daughter1->t = mother->t + life_time;
     daughter1->x = mother->x + mother->px/mother->E*life_time;
@@ -552,6 +553,7 @@ void particle_decay::perform_three_body_decay(iSS_Hadron *mother,
         double tau = mother->E/(M_sampled)*1./M_width;
         life_time = -tau*log(ran_gen_ptr->rand_uniform())*0.19733;  // convert unit to fm
     }
+    if (vertex_at_production_) life_time = 0.;
     // compute the decay position
     double decay_time = mother->t + life_time;
     double decay_x = mother->x + mother->px/mother->E*life_time;

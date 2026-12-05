@@ -28,6 +28,11 @@ class particle_decay {
     //! closed even at their lowest masses is re-drawn among the open ones.
     //! Only for the SMASH list: the UrQMD and PDG lists decay as before.
     const bool smash_list_;
+    //! decay_vertex_at_production: the daughters start where the mother was
+    //! made instead of where she decays (the lifetime is still drawn, so the
+    //! momenta are those of the default): every hadron then keeps the
+    //! production point, and so the eta_s, of its primary.
+    bool vertex_at_production_ = false;
     //! the lightest mass a particle can have and still decay (its own mass if
     //! it is stable): the lower end of its Breit-Wigner as a daughter
     std::unordered_map<int, double> min_mass_cache_;
@@ -56,6 +61,13 @@ class particle_decay {
                    AfterburnerType afterburner_type,
                    std::string table_path="iSS_tables");
     ~particle_decay();
+
+    void set_decay_vertex_at_production(bool on) {
+        vertex_at_production_ = on;
+    }
+    bool get_decay_vertex_at_production() const {
+        return vertex_at_production_;
+    }
 
     //! This function reads in resonance decay table
     int read_resonances_list();

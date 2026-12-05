@@ -196,6 +196,8 @@ FSSW::FSSW(std::shared_ptr<RandomUtil::Random> ran_gen,
         flag_perform_decays_ = true;
         decayer_ptr_ = std::unique_ptr<particle_decay>(new particle_decay(
                                 ran_gen_ptr, afterburner_type_, table_path_));
+        decayer_ptr_->set_decay_vertex_at_production(
+                paraRdr->getVal("decay_vertex_at_production", 0) != 0);
     } else {
         flag_perform_decays_ = false;
     }
@@ -1668,6 +1670,9 @@ void FSSW::prepare_workers() {
             if (decays) {
                 w->own_decayer.reset(new particle_decay(
                             w->ran_gen, afterburner_type_, table_path_));
+                w->own_decayer->set_decay_vertex_at_production(
+                    decayer_ptr_ != nullptr
+                    && decayer_ptr_->get_decay_vertex_at_production());
                 w->decayer = w->own_decayer.get();
             }
             workers_[it] = std::move(w);
