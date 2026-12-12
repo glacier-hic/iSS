@@ -463,15 +463,32 @@ void FSSW::shell() {
         addSpectatorsToHadronList();
     if (decays_on() && afterburner_type_ == AfterburnerType::SMASH) {
         // the SMASH list's closed channels (particle_decay::smash_list_)
-        if (echoLevel_ > 0 || decayer_ptr_->get_n_undecayed() > 0) {
+        // and the safety nets of the float masses (particle_decay.h): one
+        // summary instead of a message per hadron
+        const long n_round = decayer_ptr_->get_n_float_rejected()
+                             + decayer_ptr_->get_n_no_room()
+                             + decayer_ptr_->get_n_at_rest();
+        const bool bad = (decayer_ptr_->get_n_undecayed() > 0
+                          || decayer_ptr_->get_n_decay_failed() > 0);
+        if (echoLevel_ > 0 || bad || n_round > 0) {
             messager_ << "SMASH-list decays: " << decayer_ptr_->get_n_closed_at_pole()
                       << " channels closed at the pole masses opened with "
                       << "Breit-Wigner daughter masses, "
                       << decayer_ptr_->get_n_redrawn() << " re-drawn, "
                       << decayer_ptr_->get_n_undecayed()
                       << " mothers left undecayed (no channel open)";
-            messager_.flush(decayer_ptr_->get_n_undecayed() > 0 ? "warning"
-                                                                 : "info");
+            if (n_round > 0 || decayer_ptr_->get_n_decay_failed() > 0) {
+                messager_ << "; float masses: "
+                          << decayer_ptr_->get_n_float_rejected()
+                          << " daughter-mass draws done again, "
+                          << decayer_ptr_->get_n_no_room()
+                          << " channels without room re-drawn, "
+                          << decayer_ptr_->get_n_at_rest()
+                          << " decays at rest (rounding), "
+                          << decayer_ptr_->get_n_decay_failed()
+                          << " decays without room (mother kept)";
+            }
+            messager_.flush(bad ? "warning" : "info");
         }
     }
 
