@@ -65,13 +65,6 @@ class particle_decay {
     //! the floats the daughters keep them in. False: no room in this channel.
     bool daughter_masses(double M, const decay_channel_info *channel,
                          std::array<double, 5> &masses);
-    //! true if the masses, as floats, leave room in a mother of mass M (the
-    //! sum taken as perform_two/three_body_decay takes it) and, with lo, each
-    //! Breit-Wigner daughter can still decay
-    static bool fit_as_floats(double M, int n,
-                              const std::array<double, 5> &masses,
-                              const std::array<double, 5> *lo,
-                              const std::array<bool, 5> *bw);
     //! a channel open at M other than the ones tried, by branching ratio,
     //! whose daughters find room (their masses in masses); NULL if none
     decay_channel_info* redraw_with_room(double M,
@@ -122,6 +115,14 @@ class particle_decay {
     //! mass): then nothing is added, and the caller keeps the mother.
     bool perform_decays(iSS_Hadron *mother,
                         std::vector<iSS_Hadron>* daughter_list);
+
+    //! true if the masses, as floats, leave room in a mother of mass M (the
+    //! sum taken as perform_two/three_body_decay takes it) and, with lo, each
+    //! Breit-Wigner daughter can still decay
+    static bool fit_as_floats(double M, int n,
+                              const std::array<double, 5> &masses,
+                              const std::array<double, 5> *lo,
+                              const std::array<bool, 5> *bw);
 
     //! SMASH list counters (see smash_list_)
     long get_n_closed_at_pole() const { return n_closed_at_pole_; }

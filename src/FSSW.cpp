@@ -476,7 +476,7 @@ void FSSW::shell() {
                       << "Breit-Wigner daughter masses, "
                       << decayer_ptr_->get_n_redrawn() << " re-drawn, "
                       << decayer_ptr_->get_n_undecayed()
-                      << " mothers left undecayed (no channel open)";
+                      << " mothers left undecayed (no channel open, or none with room)";
             if (n_round > 0 || decayer_ptr_->get_n_decay_failed() > 0) {
                 messager_ << "; float masses: "
                           << decayer_ptr_->get_n_float_rejected()
@@ -486,8 +486,11 @@ void FSSW::shell() {
                           << decayer_ptr_->get_n_at_rest()
                           << " decays at rest (rounding), "
                           << decayer_ptr_->get_n_decay_failed()
-                          << " decays without room (mother kept)";
+                          << " decays without room";
             }
+            messager_ << "; mothers kept: "
+                      << decayer_ptr_->get_n_undecayed()
+                                         + decayer_ptr_->get_n_decay_failed();
             messager_.flush(bad ? "warning" : "info");
         }
     }

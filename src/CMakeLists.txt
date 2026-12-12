@@ -49,7 +49,10 @@ if (unittest)
     target_link_libraries (unittest_Spectators.e ${lib_name} ${LIBS})
     add_executable (unittest_Random.e Random_UnitTest.cpp)
     target_link_libraries (unittest_Random.e ${lib_name} ${LIBS})
-    install(TARGETS unittest_Spectators.e unittest_Random.e ${lib_name}
+    add_executable (unittest_particle_decay.e particle_decay_UnitTest.cpp)
+    target_link_libraries (unittest_particle_decay.e ${lib_name} ${LIBS})
+    install(TARGETS unittest_Spectators.e unittest_Random.e
+            unittest_particle_decay.e ${lib_name}
             RUNTIME DESTINATION ${CMAKE_HOME_DIRECTORY}/tests
             LIBRARY DESTINATION lib
             ARCHIVE DESTINATION lib/static)
