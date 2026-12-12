@@ -291,7 +291,16 @@ bool particle_decay::perform_decays(
     int N_decay_part = picked_channel->decay_Npart;
     std::array<double, 5> masses;
     if (smash_list_ && (N_decay_part == 2 || N_decay_part == 3)) {
-        daughter_masses(mother->mass, picked_channel, masses);
+        if (!daughter_masses(mother->mass, picked_channel, masses)) {
+            // no room for the daughters (as floats): another open channel
+            picked_channel = redraw_with_room(mother->mass, mother_decay_info,
+                                              picked_channel, masses);
+            if (picked_channel == NULL) {
+                n_undecayed_++;
+                return(false);
+            }
+            N_decay_part = picked_channel->decay_Npart;
+        }
     } else {
         for (int k = 0; k < N_decay_part && k < 5; k++) {
             masses[k] = get_particle_mass(picked_channel->decay_part[k]);
@@ -305,7 +314,9 @@ bool particle_decay::perform_decays(
         daughter2.pid = decay_part2_monval;
         daughter1.mass = masses[0];
         daughter2.mass = masses[1];
-        perform_two_body_decay(mother, &daughter1, &daughter2);
+        if (!perform_two_body_decay(mother, &daughter1, &daughter2)) {
+            return(false);
+        }
         daughter_list->push_back(daughter1);
         daughter_list->push_back(daughter2);
     } else if (N_decay_part == 3) {
@@ -319,7 +330,10 @@ bool particle_decay::perform_decays(
         daughter1.mass = masses[0];
         daughter2.mass = masses[1];
         daughter3.mass = masses[2];
-        perform_three_body_decay(mother, &daughter1, &daughter2, &daughter3);
+        if (!perform_three_body_decay(mother, &daughter1, &daughter2,
+                                      &daughter3)) {
+            return(false);
+        }
         daughter_list->push_back(daughter1);
         daughter_list->push_back(daughter2);
         daughter_list->push_back(daughter3);
@@ -382,13 +396,31 @@ bool particle_decay::channel_can_open(double M,
 }
 
 
-void particle_decay::daughter_masses(double M,
+bool particle_decay::fit_as_floats(double M, int n,
+                                   const std::array<double, 5> &masses,
+                                   const std::array<double, 5> *lo,
+                                   const std::array<bool, 5> *bw) {
+    // a hadron keeps its mass as a float (iSS_Hadron::mass): masses that fit
+    // in double can stop fitting once rounded, and a Breit-Wigner daughter
+    // drawn just above its lowest mass can fall onto it (it then cannot decay)
+    double total = 0.;
+    for (int k = 0; k < n; k++) {
+        const double m = static_cast<float>(masses[k]);
+        if (lo != nullptr && (*bw)[k] && !(m > (*lo)[k])) return(false);
+        total += m;
+    }
+    return(total < M);
+}
+
+
+bool particle_decay::daughter_masses(double M,
                                      const decay_channel_info *channel,
                                      std::array<double, 5> &masses) {
     const int n = channel->decay_Npart;
     std::array<double, 5> lo, width;
     std::array<bool, 5> bw;
     double sum_pole = 0., sum_lo = 0.;
+    int n_bw = 0;
     for (int k = 0; k < n; k++) {
         const int d = channel->decay_part[k];
         const particle_info *dr = find_resonance(d);
@@ -398,13 +430,24 @@ void particle_decay::daughter_masses(double M,
         lo[k] = bw[k] ? min_decay_mass(d) : masses[k];
         sum_pole += masses[k];
         sum_lo += lo[k];
+        if (bw[k]) n_bw++;
     }
-    if (sum_pole < M) return;    // open at the pole masses: as before
-    n_closed_at_pole_++;
-    std::array<double, 5> pole = masses;
+    if (sum_pole < M) {
+        // open at the pole masses: as before
+        if (fit_as_floats(M, n, masses, nullptr, nullptr)) return(true);
+        // they fit only in double: Breit-Wigner masses, if any
+        n_float_rejected_++;
+        if (n_bw == 0) return(false);
+    } else {
+        n_closed_at_pole_++;
+    }
+    if (!(sum_lo < M)) return(false);   // closed even at the lowest masses
+    std::array<double, 5> pole;
+    for (int k = 0; k < n; k++) pole[k] = get_particle_mass(channel->decay_part[k]);
     // each unstable daughter from its Breit-Wigner between its lowest mass
     // and what the others leave at their lowest; with two or more of them
-    // the sum can still exceed M: draw again
+    // the sum can still exceed M: draw again. A draw that fits only in
+    // double (rounding, about 1e-8 of the draws) is drawn again too.
     for (int itry = 0; itry < 10000; itry++) {
         double total = 0.;
         for (int k = 0; k < n; k++) {
@@ -414,11 +457,48 @@ void particle_decay::daughter_masses(double M,
             }
             total += masses[k];
         }
-        if (total < M) return;
+        if (total < M) {
+            if (fit_as_floats(M, n, masses, &lo, &bw)) return(true);
+            n_float_rejected_++;
+        }
     }
-    // never seen: share the room above the lowest masses evenly
-    const double room = (M - sum_lo)/n;
+    // never seen: share half the room above the lowest masses, which leaves
+    // the other half as a margin
+    const double room = (M - sum_lo)/(2.*n_bw);
     for (int k = 0; k < n; k++) masses[k] = lo[k] + (bw[k] ? room : 0.);
+    return(fit_as_floats(M, n, masses, &lo, &bw));
+}
+
+
+decay_channel_info* particle_decay::redraw_with_room(
+        double M, const particle_info *mother_info, decay_channel_info *failed,
+        std::array<double, 5> &masses) {
+    std::vector<const decay_channel_info*> tried(1, failed);
+    auto usable = [&](const decay_channel_info *channel) {
+        if (channel->branching_ratio <= 0.) return(false);
+        for (auto *t : tried) if (t == channel) return(false);
+        return(channel_can_open(M, channel));
+    };
+    for (;;) {
+        n_no_room_++;
+        double open_sum = 0.;
+        for (auto *channel : mother_info->decay_channels) {
+            if (usable(channel)) open_sum += channel->branching_ratio;
+        }
+        if (open_sum <= 0.) return(NULL);
+        const double random_open = ran_gen_ptr->rand_uniform()*open_sum;
+        double cumulated = 0.;
+        decay_channel_info *picked = NULL;
+        for (auto *channel : mother_info->decay_channels) {
+            if (usable(channel)) {
+                picked = channel;
+                cumulated += channel->branching_ratio;
+                if (cumulated > random_open) break;
+            }
+        }
+        if (daughter_masses(M, picked, masses)) return(picked);
+        tried.push_back(picked);
+    }
 }
 
 //! This function returns the particle mass for a given particle id
@@ -434,7 +514,7 @@ double particle_decay::get_particle_mass(int POI_monval) {
 }
 
 //! This function perform two body decay
-void particle_decay::perform_two_body_decay(iSS_Hadron *mother,
+bool particle_decay::perform_two_body_decay(iSS_Hadron *mother,
                                             iSS_Hadron *daughter1,
                                             iSS_Hadron *daughter2) {
     double M_pole = mother->mass;
@@ -443,15 +523,19 @@ void particle_decay::perform_two_body_decay(iSS_Hadron *mother,
     double m2 = daughter2->mass;
     double M_min = m1 + m2;
     if (M_pole < M_min) {
-        cout << "Error:particleSamples::perform_two_body_decay:"
-             << "can not found decays!" << endl;
-        cout << "M = " << M_pole << ", m1 = " << m1 << ", m2 = " << m2 << endl;
-        exit(1);
+        // no room: by rounding only (a channel open at the pole masses of a
+        // list that is not the SMASH one), decay at rest; else keep the mother
+        if (M_min - M_pole > 1e-6*M_pole) {
+            n_decay_failed_++;
+            return(false);
+        }
+        n_at_rest_++;
     }
     //double M_sampled = sample_breit_wigner(M_pole, M_width, M_min);
     double M_sampled = M_pole;
     double temp = M_sampled*M_sampled - m1*m1 - m2*m2;
-    double p_lrf = sqrt(temp*temp - 4*m1*m1*m2*m2)/(2*M_sampled);
+    const double p_lrf2 = temp*temp - 4*m1*m1*m2*m2;
+    double p_lrf = (p_lrf2 > 0.) ? sqrt(p_lrf2)/(2*M_sampled) : 0.;
 
     // randomly pick emission angle
     double phi = ran_gen_ptr->rand_uniform()*2*M_PI;
@@ -505,12 +589,12 @@ void particle_decay::perform_two_body_decay(iSS_Hadron *mother,
     daughter2->y = mother->y + mother->py/mother->E*life_time;
     daughter2->z = mother->z + mother->pz/mother->E*life_time;
 
-    return;
+    return(true);
 }
 
 
 //! This function perform 3 body decays
-void particle_decay::perform_three_body_decay(iSS_Hadron *mother,
+bool particle_decay::perform_three_body_decay(iSS_Hadron *mother,
                                               iSS_Hadron *daughter1,
                                               iSS_Hadron *daughter2,
                                               iSS_Hadron *daughter3) {
@@ -520,21 +604,24 @@ void particle_decay::perform_three_body_decay(iSS_Hadron *mother,
     double m2 = daughter2->mass;
     double m3 = daughter3->mass;
     double M_min = m1 + m2 + m3;
-    if (M_pole < M_min) {
-        cout << "Error:particleSamples::perform_three_body_decay:"
-             << "can not found decays!" << endl;
-        cout << "M = " << M_pole << ", m1 = " << m1 << ", m2 = " << m2
-             << ", m3 = " << m3 << endl;
-        cout << "reso: " << mother->pid << ", m1: " << daughter1->pid
-             << ", m2: " << daughter2->pid << ", m3: " << daughter3->pid
-             << endl;
-        exit(1);
+    // no room: by rounding only, decay at rest; else keep the mother (as
+    // in perform_two_body_decay)
+    const bool at_rest = !(M_pole > M_min);
+    if (at_rest) {
+        if (M_min - M_pole > 1e-6*M_pole) {
+            n_decay_failed_++;
+            return(false);
+        }
+        n_at_rest_++;
     }
     //double M_sampled = sample_breit_wigner(M_pole, M_width, M_min);
     double M_sampled = M_pole;
     // generate lrf E1, E2, and theta12 using accept and reject method
     double E1_lrf, E2_lrf, E3_lrf, p1_lrf, p2_lrf, cos12_lrf;
-    do {
+    if (at_rest) {
+        E1_lrf = m1; E2_lrf = m2; E3_lrf = m3;
+        p1_lrf = 0.; p2_lrf = 0.; cos12_lrf = 1.;
+    } else do {
         do {
             E1_lrf = ran_gen_ptr->rand_uniform()*(M_sampled - m1 - m2 - m3) + m1;
             E2_lrf = ran_gen_ptr->rand_uniform()*(M_sampled - m1 - m2 - m3) + m2;
@@ -632,7 +719,7 @@ void particle_decay::perform_three_body_decay(iSS_Hadron *mother,
     daughter3->y = decay_y;
     daughter3->z = decay_z;
 
-    return;
+    return(true);
 }
 
 //! This function sample mother particle mass according to breit-wigner
