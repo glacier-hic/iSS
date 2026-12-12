@@ -35,7 +35,9 @@ option (link_with_lib "Link executable with the libarary" ON)
 option (unittest "Build Unit tests" OFF)
 
 if (unittest)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DDOCTEST_CONFIG_IMPLEMENT_WITH_MAIN")
+    # the bundled doctest 1.2.7 sizes an array with SIGSTKSZ, which is no
+    # longer a constant from glibc 2.34 on: no POSIX signal handler
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DDOCTEST_CONFIG_IMPLEMENT_WITH_MAIN -DDOCTEST_CONFIG_NO_POSIX_SIGNALS")
 else (unittest)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DDOCTEST_CONFIG_DISABLE")
 endif (unittest)
