@@ -1740,21 +1740,33 @@ void FSSW::sample_species_block_fused(const std::vector<int> &species_idx,
     const int n_sp = static_cast<int>(species_idx.size());
     if (static_cast<int>(species_cdf_.size()) < n_sp) species_cdf_.resize(n_sp);
     species_cdf_sum_.assign(n_sp, 0.);
+    for (int sp = 0; sp < n_sp; sp++) species_cdf_[sp].resize(FO_length + 1);
+    // Each running sum is a chain of dependent additions, so one species per
+    // thread waits on the adder: a thread runs the sums of K species at once,
+    // cell by cell (each in its own order, so the same sums), K from the
+    // species per thread
+#ifdef _OPENMP
+    const int n_threads = std::max(1, omp_get_max_threads());
+#else
+    const int n_threads = 1;
+#endif
+    const int per = (n_sp + n_threads - 1)/n_threads;
+    const int K = per >= 8 ? 8 : per >= 4 ? 4 : per >= 2 ? 2 : 1;
+    const int n_groups = (n_sp + K - 1)/K;
     #pragma omp parallel for schedule(static, 1)
-    for (int sp = 0; sp < n_sp; sp++) {
-        std::vector<double> &cdf = species_cdf_[sp];
-        cdf.resize(FO_length + 1);
-        double *out = cdf.data();
-        const double zero = 0;
-        double sum = 0.0;
-        out[0] = 0.0;
-        for (long l = 0; l < FO_length; l++) {
-            double val = yield_by_state(sp, l);
-            if (val < zero) val = zero;
-            sum += val;
-            out[l+1] = sum;
+    for (int g = 0; g < n_groups; g++) {
+        const int s0 = g*K;
+        const int n_k = std::min(K, n_sp - s0);
+        switch (n_k) {
+            case 8: build_cdfs_by_state<8>(s0); break;
+            case 7: build_cdfs_by_state<7>(s0); break;
+            case 6: build_cdfs_by_state<6>(s0); break;
+            case 5: build_cdfs_by_state<5>(s0); break;
+            case 4: build_cdfs_by_state<4>(s0); break;
+            case 3: build_cdfs_by_state<3>(s0); break;
+            case 2: build_cdfs_by_state<2>(s0); break;
+            default: build_cdfs_by_state<1>(s0); break;
         }
-        species_cdf_sum_[sp] = sum;
     }
     for (int sp = 0; sp < n_sp; sp++) {
         const int idx = species_idx[sp];

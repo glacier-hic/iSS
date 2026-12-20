@@ -437,6 +437,29 @@ class FSSW {
                                      RandomVariable1DArray &rand1D);
     void sample_species_block_fused(const std::vector<int> &species_idx,
                                     const std::vector<int> &block_n);
+    //! the inverse CDFs of species s0 .. s0+K-1 of the block, their running
+    //! sums interleaved cell by cell (RandomVariable1DArray::build's sum for
+    //! each: every value below zero taken as zero, in the cells' order)
+    template <int K>
+    void build_cdfs_by_state(const int s0) {
+        double *out[K];
+        double sum[K];
+        for (int k = 0; k < K; k++) {
+            out[k] = species_cdf_[s0 + k].data();
+            out[k][0] = 0.0;
+            sum[k] = 0.0;
+        }
+        const double zero = 0;
+        for (long l = 0; l < FO_length; l++) {
+            for (int k = 0; k < K; k++) {
+                double val = yield_by_state(s0 + k, l);
+                if (val < zero) val = zero;
+                sum[k] += val;
+                out[k][l+1] = sum[k];
+            }
+        }
+        for (int k = 0; k < K; k++) species_cdf_sum_[s0 + k] = sum[k];
+    }
     //! per species of the block, the inverse CDF over the cells built with
     //! the yields in one pass (yield_by_state), the species on threads
     std::vector<std::vector<double>> species_cdf_;
