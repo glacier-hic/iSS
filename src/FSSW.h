@@ -401,6 +401,22 @@ class FSSW {
     long cell_at(const long l) const {
         return cell_order_ ? cell_order_[l] : l;
     }
+    //! the cells' distinct thermodynamic states (T, mu_B, mu_S, mu_Q), found
+    //! once per surface (prepare_cell_yield_inputs): cell l (in the yield
+    //! loop's order) is in state cell_state_[l]. A surface has far fewer
+    //! states than cells (a MUSIC Au+Au surface: 13,000 for 1.2M cells), and
+    //! calculate_dN_analytic depends on the cell only through its state.
+    bool cellStatesReady_ = false;
+    std::vector<uint32_t> cell_state_;
+    std::vector<float> state_T_, state_muB_, state_muS_, state_muQ_;
+    //! calculate_dN_analytic of every (state u, species s of the current
+    //! block) at [u*n_species + s], computed once per block of species
+    std::vector<std::array<double, 6>> state_results_;
+    //! the first cell of every state (where its delta f coefficients are)
+    std::vector<long> state_first_cell_;
+    //! per (state, species): the equilibrium integral and the bulk delta f
+    //! bracket, as the yield loop combines them with dsigma.u and Pi
+    std::vector<double> state_r0_, state_bracket_;
 };
 
 #endif  // SRC_FSSW_H_

@@ -16,7 +16,9 @@
 #include <iomanip>
 #include <vector>
 #include <array>
+#include <cstring>
 #include <limits>
+#include <unordered_map>
 
 #include "zlib.h"
 #include "data_struct.h"
@@ -884,11 +886,78 @@ void FSSW::prepare_cell_yield_inputs() {
         }
     }
     cellYieldInputsReady_ = true;
+
+    // the cells' distinct states, bit for bit: (T, mu_B, mu_S, mu_Q) and,
+    // when they are cached, the delta f coefficients (a cell's yield depends
+    // on nothing else but dsigma.u and Pi); numbered in the order of their
+    // first cell (per-species chemical potentials, PCE: not then)
+    cellStatesReady_ = false;
+    cell_state_.clear();
+    state_T_.clear();
+    state_muB_.clear();
+    state_muS_.clear();
+    state_muQ_.clear();
+    state_first_cell_.clear();
+    if (flag_PCE_ != 1 && FO_length > 0
+            && FO_length < static_cast<long>(UINT32_MAX)) {
+        struct Key {
+            uint32_t w[4 + 2*kMaxVisCoeffs_];
+            bool operator==(const Key &o) const {
+                return std::memcmp(w, o.w, sizeof w) == 0;
+            }
+        };
+        struct KeyHash {
+            size_t operator()(const Key &k) const {
+                uint64_t h = 1469598103934665603ULL;
+                for (uint32_t x : k.w) {
+                    h = (h ^ x)*1099511628211ULL;
+                }
+                return static_cast<size_t>(h);
+            }
+        };
+        std::unordered_map<Key, uint32_t, KeyHash> index;
+        cell_state_.resize(FO_length);
+        for (long l = 0; l < FO_length; l++) {
+            Key k;
+            std::memcpy(&k.w[0], &cell_T_[l], 4);
+            std::memcpy(&k.w[1], &cell_muB_[l], 4);
+            std::memcpy(&k.w[2], &cell_muS_[l], 4);
+            std::memcpy(&k.w[3], &cell_muQ_[l], 4);
+            if (cellVisCoeffsReady_) {
+                std::memcpy(&k.w[4], &cellVisCoeffs_[l*kMaxVisCoeffs_],
+                            kMaxVisCoeffs_*sizeof(double));
+            } else {
+                std::memset(&k.w[4], 0, kMaxVisCoeffs_*sizeof(double));
+            }
+            auto it = index.find(k);
+            if (it == index.end()) {
+                const uint32_t u = static_cast<uint32_t>(state_T_.size());
+                it = index.emplace(k, u).first;
+                state_first_cell_.push_back(l);
+                state_T_.push_back(cell_T_[l]);
+                state_muB_.push_back(cell_muB_[l]);
+                state_muS_.push_back(cell_muS_[l]);
+                state_muQ_.push_back(cell_muQ_[l]);
+            }
+            cell_state_[l] = it->second;
+        }
+        cellStatesReady_ = true;
+    }
 }
 
 
 void FSSW::release_cell_yield_inputs() {
     cellYieldInputsReady_ = false;
+    cellStatesReady_ = false;
+    std::vector<uint32_t>().swap(cell_state_);
+    std::vector<float>().swap(state_T_);
+    std::vector<float>().swap(state_muB_);
+    std::vector<float>().swap(state_muS_);
+    std::vector<float>().swap(state_muQ_);
+    std::vector<long>().swap(state_first_cell_);
+    std::vector<std::array<double, 6>>().swap(state_results_);
+    std::vector<double>().swap(state_r0_);
+    std::vector<double>().swap(state_bracket_);
     std::vector<float>().swap(cell_dsigma_u_);
     std::vector<float>().swap(cell_T_);
     std::vector<float>().swap(cell_muB_);
@@ -958,6 +1027,143 @@ void FSSW::calculate_dN_dxtdy_for_species_block(
         species[s].charge    = particle->charge;
         species[s].mass      = particle->mass;
         species[s].prefactor = degen/(2.*M_PI*M_PI);
+    }
+
+    // calculate_dN_analytic depends on the cell only through (T, mu_B, mu_S,
+    // mu_Q): with the cells' states known, evaluate it once per (state,
+    // species) with the arguments the cell loop would pass, and look it up
+    // there; the same function of the same arguments, so the same results
+    const bool by_state = packed_inputs && cellStatesReady_;
+    if (by_state) {
+        const long n_states = static_cast<long>(state_T_.size());
+        state_results_.resize(static_cast<size_t>(n_states)*n_species);
+        #pragma omp parallel for schedule(dynamic, 64)
+        for (long u = 0; u < n_states; u++) {
+            const float muB = state_muB_[u];
+            const float muS = state_muS_[u];
+            const float muQ = state_muQ_[u];
+            const double temp = state_T_[u];
+            for (int s = 0; s < n_species; s++) {
+                const int baryon  = species[s].baryon;
+                const int strange = species[s].strange;
+                const int charge  = species[s].charge;
+                double mu = baryon*muB + strange*muS + charge*muQ;
+                std::array<double, 6> &res =
+                    state_results_[static_cast<size_t>(u)*n_species + s];
+                res.fill(0.0);
+                calculate_dN_analytic(species[s].particle, mu, temp, res);
+            }
+        }
+    }
+
+    // With the delta f coefficients in the states too, everything but
+    // dsigma.u and Pi is a function of (state, species): its terms once per
+    // (state, species), then per species a loop over the cells without
+    // branches. Each expression keeps the general loop's operands and
+    // grouping (a*b*c*d is ((a*b)*c)*d; iSS builds with -std=c++11, so GCC
+    // contracts nothing and clang only within an expression), so the yields
+    // are the general loop's, bit for bit.
+    if (by_state && cached_coeffs && !bINCLUDE_DIFFUSION_DELTAF
+            && flag_PCE_ != 1) {
+        const long n_states = static_cast<long>(state_T_.size());
+        const int kind = bulk_deltaf_kind_;
+        const bool bulk = bINCLUDE_BULK_DELTAF;
+        state_r0_.resize(static_cast<size_t>(n_states)*n_species);
+        state_bracket_.resize(static_cast<size_t>(n_states)*n_species);
+        std::vector<double> state_v0(n_states);
+        #pragma omp parallel for schedule(static)
+        for (long u = 0; u < n_states; u++) {
+            const double *visCoefficients =
+                &cellVisCoeffs_[state_first_cell_[u]*kMaxVisCoeffs_];
+            state_v0[u] = visCoefficients[0];
+            for (int s = 0; s < n_species; s++) {
+                const size_t k = static_cast<size_t>(u)*n_species + s;
+                const std::array<double, 6> &results_ptr = state_results_[k];
+                const int baryon  = species[s].baryon;
+                const int strange = species[s].strange;
+                const int charge  = species[s].charge;
+                const double mass = species[s].mass;
+                state_r0_[k] = results_ptr[0];
+                double bracket = 0.;
+                if (bulk) {
+                    if (kind == 1 || kind == 21) {
+                        bracket = (- visCoefficients[1]*results_ptr[1]
+                                   + results_ptr[2]);
+                    } else if (kind == 11) {
+                        bracket = (  results_ptr[1]*mass*mass*visCoefficients[0]
+                                   + results_ptr[2]*baryon*visCoefficients[1]
+                                   + results_ptr[3]*visCoefficients[2]);
+                    } else if (kind == 20) {
+                        bracket = (  results_ptr[1]*mass*mass*visCoefficients[2]
+                                   + results_ptr[2]*(  baryon*visCoefficients[3]
+                                                     + strange*visCoefficients[4]
+                                                     + charge*visCoefficients[5])
+                                   + results_ptr[3]*(  visCoefficients[1]
+                                                     - visCoefficients[2]));
+                    }
+                }
+                state_bracket_[k] = bracket;
+            }
+        }
+        const bool bulk_as_is = (kind == 21 || kind == 20 || kind == 11
+                                 || kind == 0);
+        const bool kind_1_21 = bulk && (kind == 1 || kind == 21);
+        const bool kind_11_20 = bulk && (kind == 11 || kind == 20);
+        const bool reg = flagRegVisYield_;
+        const float *dsu = cell_dsigma_u_.data();
+        const float *bPi = cell_bulkPi_.data();
+        const uint32_t *st = cell_state_.data();
+        const double *r0 = state_r0_.data();
+        const double *br = state_bracket_.data();
+        const double *v0 = state_v0.data();
+        for (int s = 0; s < n_species; s++) {
+            const double up_s = unit_factor*species[s].prefactor;
+            double *__restrict__ out = dN_out + static_cast<size_t>(s)*FO_length;
+            #pragma omp parallel for schedule(static)
+            for (long l = 0; l < FO_length; l++) {
+                const uint32_t u = st[l];
+                const size_t k = static_cast<size_t>(u)*n_species + s;
+                const double dsigma_dot_u = dsu[l];
+                double bulkPi = 0.0;
+                if (bulk) {
+                    bulkPi = bulk_as_is ? double(bPi[l]) : bPi[l]/hbarC;
+                }
+                const double N_eq = up_s*dsigma_dot_u*r0[k];
+                double deltaN_bulk = 0.0;
+                if (kind_1_21) {
+                    deltaN_bulk = (up_s*dsigma_dot_u*(- bulkPi*v0[u]))*br[k];
+                } else if (kind_11_20) {
+                    deltaN_bulk = up_s*dsigma_dot_u*bulkPi*br[k];
+                }
+                const double deltaN_qmu = 0.0;
+                double total_N = N_eq + deltaN_bulk + deltaN_qmu;
+                if (reg) {
+                    total_N = std::min(2.*N_eq, total_N);
+                }
+                out[l] = std::max(0., total_N);
+            }
+        }
+        if (block_yield_out != nullptr) {
+            const long n_blocks = static_cast<long>(block_word_.size());
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (long ob = 0; ob < n_blocks; ob++) {
+                for (int s = 0; s < n_species; s++) {
+                    const double *dN_s = dN_out + static_cast<size_t>(s)*FO_length;
+                    double block_yield = 0.;
+                    for (long l = block_start_[ob]; l < block_start_[ob + 1]; l++) {
+                        block_yield += dN_s[l];
+                    }
+                    block_yield_out[s*n_blocks + ob] = block_yield;
+                }
+            }
+        }
+        sw.toc();
+        if (AMOUNT_OF_OUTPUT > 2) {
+            cout << endl << " -- calculate_dN_dxtdy_for_species_block (by "
+                 << "state) finished in " << sw.takeTime() << " seconds."
+                 << endl;
+        }
+        return;
     }
 
     // Every cell writes only its own dN_dxtdy elements, so the cells can be
@@ -1066,23 +1272,29 @@ void FSSW::calculate_dN_dxtdy_for_species_block(
             const int charge  = species[s].charge;
             const double mass = species[s].mass;
             const double prefactor = species[s].prefactor;
-            std::array<double, 6> &results_ptr = results[s];
+            const std::array<double, 6> *results_of_cell;
+            if (by_state) {
+                results_of_cell = &state_results_[
+                    static_cast<size_t>(cell_state_[l])*n_species + s];
+            } else {
+                double mu = baryon*muB + strange*muS + charge*muQ;
+                if (flag_PCE_ == 1) {
+                    double mu_PCE = surf->particle_mu_PCE[species_idx[s]];
+                    mu += mu_PCE;
+                }
+
+                // calculate dN / (dxt dy)
+                if (!(mu == last_mu[s] && temp == last_temp[s])) {
+                    calculate_dN_analytic(particle, mu, temp, results[s]);
+                    last_mu[s] = mu;
+                    last_temp[s] = temp;
+                }
+                results_of_cell = &results[s];
+            }
+            const std::array<double, 6> &results_ptr = *results_of_cell;
 
             // calculate dN / (dxt dy) for all particles
             double total_N = 0;
-
-            double mu = baryon*muB + strange*muS + charge*muQ;
-            if (flag_PCE_ == 1) {
-                double mu_PCE = surf->particle_mu_PCE[species_idx[s]];
-                mu += mu_PCE;
-            }
-
-            // calculate dN / (dxt dy)
-            if (!(mu == last_mu[s] && temp == last_temp[s])) {
-                calculate_dN_analytic(particle, mu, temp, results_ptr);
-                last_mu[s] = mu;
-                last_temp[s] = temp;
-            }
 
             double N_eq = unit_factor*prefactor*dsigma_dot_u*results_ptr[0];
 
