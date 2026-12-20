@@ -9,6 +9,7 @@
 
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,8 @@
 #include "pretty_ostream.h"
 #include "MomentumSamplerShell.h"
 #include "eos_4D_foriSS.h"
+
+class RandomVariable1DArray;
 
 class FSSW {
  private:
@@ -231,9 +234,12 @@ class FSSW {
 
     void prepare_cell_blocks();
     void release_cell_blocks();
+    //! (dN_cell nullptr: the yields by state, species s_block of the block
+    //! prepare_state_terms was given)
     void sample_one_species_correlated(const int real_particle_idx,
                                        const double *dN_cell,
-                                       const double *block_yields);
+                                       const double *block_yields,
+                                       const int s_block = 0);
 
     //! Correlated sampling on several threads (OpenMP). Every draw is
     //! addressed by (seed, species, block, hadron) in a Philox stream, so a
@@ -282,7 +288,7 @@ class FSSW {
                                          const double *dN_group);
     void sample_block_correlated(SamplerWorker &w, BlockSink &sink,
                                  const particle_info *particle,
-                                 const double *dN_cell,
+                                 const double *dN_cell, const int s_block,
                                  const double block_yield, const long b,
                                  const uint32_t seed, const int n_keep,
                                  const bool decays, const double y_LB,
@@ -417,6 +423,55 @@ class FSSW {
     //! per (state, species): the equilibrium integral and the bulk delta f
     //! bracket, as the yield loop combines them with dsigma.u and Pi
     std::vector<double> state_r0_, state_bracket_;
+    //! per state: the first delta f coefficient (Chapman-Enskog bulk)
+    std::vector<double> state_v0_;
+    //! the species block's terms are ready (prepare_state_terms), with the
+    //! settings yield_by_state applies
+    bool stateTermsReady_ = false;
+    int term_n_species_ = 0;
+    std::vector<double> term_up_;   // per species: 1/(hbar c)^3 g/(2 pi^2)
+    bool term_bulk_ = false, term_bulk_as_is_ = false, term_kind_1_21_ = false,
+         term_kind_11_20_ = false, term_reg_ = false;
+    void fill_state_results(const std::vector<int> &species_idx);
+    void sample_one_species_from_cdf(const int real_particle_idx,
+                                     RandomVariable1DArray &rand1D);
+    void sample_species_block_fused(const std::vector<int> &species_idx,
+                                    const std::vector<int> &block_n);
+    //! per species of the block, the inverse CDF over the cells built with
+    //! the yields in one pass (yield_by_state), the species on threads
+    std::vector<std::vector<double>> species_cdf_;
+    std::vector<double> species_cdf_sum_;
+    bool prepare_state_terms(const std::vector<int> &species_idx);
+    //! The yield dN/(dxt dy) of species s (of the block prepare_state_terms
+    //! was given) in cell l: the general loop's arithmetic, each expression
+    //! with its operands and grouping (a*b*c*d is ((a*b)*c)*d; iSS builds
+    //! with -std=c++11, so GCC contracts nothing and clang only within an
+    //! expression), so the same value bit for bit.
+    double yield_by_state(const int s, const long l) const {
+        const uint32_t u = cell_state_[l];
+        const size_t k = static_cast<size_t>(u)*term_n_species_ + s;
+        const double up_s = term_up_[s];
+        const double dsigma_dot_u = cell_dsigma_u_[l];
+        double bulkPi = 0.0;
+        if (term_bulk_) {
+            bulkPi = term_bulk_as_is_ ? double(cell_bulkPi_[l])
+                                      : cell_bulkPi_[l]/iSS_data::hbarC;
+        }
+        const double N_eq = up_s*dsigma_dot_u*state_r0_[k];
+        double deltaN_bulk = 0.0;
+        if (term_kind_1_21_) {
+            deltaN_bulk = (up_s*dsigma_dot_u*(- bulkPi*state_v0_[u]))
+                          *state_bracket_[k];
+        } else if (term_kind_11_20_) {
+            deltaN_bulk = up_s*dsigma_dot_u*bulkPi*state_bracket_[k];
+        }
+        const double deltaN_qmu = 0.0;
+        double total_N = N_eq + deltaN_bulk + deltaN_qmu;
+        if (term_reg_) {
+            total_N = std::min(2.*N_eq, total_N);
+        }
+        return std::max(0., total_N);
+    }
 };
 
 #endif  // SRC_FSSW_H_

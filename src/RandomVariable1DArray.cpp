@@ -40,6 +40,15 @@ RandomVariable1DArray::RandomVariable1DArray(vector<double> *data_in,
 
 
 //----------------------------------------------------------------------
+RandomVariable1DArray::RandomVariable1DArray(std::vector<double> &prebuilt,
+                long n, double sum,
+                std::shared_ptr<RandomUtil::Random> ran_gen) {
+    data_size = n;
+    ran_gen_ = ran_gen.get();
+    invCDF = &prebuilt;
+    owns_invCDF_ = false;
+    data_sum = sum;
+}
 RandomVariable1DArray::RandomVariable1DArray(const double *data, long n,
                 std::shared_ptr<RandomUtil::Random> ran_gen,
                 vector<double> &storage, double zero) {

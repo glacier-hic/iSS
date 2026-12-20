@@ -27,6 +27,11 @@ class RandomVariable1DArray {
     RandomVariable1DArray(const double *data, long n,
                           std::shared_ptr<RandomUtil::Random> ran_gen,
                           std::vector<double> &storage, double=1e-30);
+    //! an inverse CDF the caller has built already, as build() would have
+    //! from the same data: prebuilt[0] = 0, prebuilt[l+1] the running sum
+    //! of the first l+1 values (each below zero taken as zero), sum the last
+    RandomVariable1DArray(std::vector<double> &prebuilt, long n, double sum,
+                          std::shared_ptr<RandomUtil::Random> ran_gen);
     ~RandomVariable1DArray();
     long rand();
     double return_sum();
