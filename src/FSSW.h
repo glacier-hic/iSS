@@ -440,6 +440,17 @@ class FSSW {
     //! the inverse CDFs of species s0 .. s0+K-1 of the block, their running
     //! sums interleaved cell by cell (RandomVariable1DArray::build's sum for
     //! each: every value below zero taken as zero, in the cells' order)
+    //! the yields of the block's K species in cell block ob, summed in the
+    //! cells' order into block_yield_[k*n_blocks + ob]
+    template <int K>
+    void block_yields_by_state(const long ob, const long n_blocks) {
+        double sum[K];
+        for (int k = 0; k < K; k++) sum[k] = 0.;
+        for (long l = block_start_[ob]; l < block_start_[ob + 1]; l++) {
+            for (int k = 0; k < K; k++) sum[k] += yield_by_state(k, l);
+        }
+        for (int k = 0; k < K; k++) block_yield_[k*n_blocks + ob] = sum[k];
+    }
     template <int K>
     void build_cdfs_by_state(const int s0) {
         double *out[K];

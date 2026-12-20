@@ -1634,15 +1634,19 @@ void FSSW::sample_using_dN_dxtdy_4all_particles_conventional() {
             const long n_blocks = static_cast<long>(block_word_.size());
             const int n_sp = static_cast<int>(block_species.size());
             block_yield_.resize(static_cast<size_t>(n_sp)*n_blocks);
+            // every species' block yield, the species' sums interleaved cell
+            // by cell (each in the cells' order: the same sums)
             #pragma omp parallel for schedule(dynamic, 16)
             for (long ob = 0; ob < n_blocks; ob++) {
-                for (int sp = 0; sp < n_sp; sp++) {
-                    double block_yield = 0.;
-                    for (long l = block_start_[ob]; l < block_start_[ob + 1];
-                         l++) {
-                        block_yield += yield_by_state(sp, l);
-                    }
-                    block_yield_[sp*n_blocks + ob] = block_yield;
+                switch (n_sp) {
+                    case 8: block_yields_by_state<8>(ob, n_blocks); break;
+                    case 7: block_yields_by_state<7>(ob, n_blocks); break;
+                    case 6: block_yields_by_state<6>(ob, n_blocks); break;
+                    case 5: block_yields_by_state<5>(ob, n_blocks); break;
+                    case 4: block_yields_by_state<4>(ob, n_blocks); break;
+                    case 3: block_yields_by_state<3>(ob, n_blocks); break;
+                    case 2: block_yields_by_state<2>(ob, n_blocks); break;
+                    default: block_yields_by_state<1>(ob, n_blocks); break;
                 }
             }
             for (size_t sp = 0; sp < block_species.size(); sp++) {
