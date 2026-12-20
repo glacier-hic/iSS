@@ -40,8 +40,17 @@ long poisson_inverse(const double u, const double lambda) {
 // lambda, so the same u gives the same k for nearly equal lambdas.
     if (lambda <= 0.) return 0;
     const long mode = static_cast<long>(lambda);
-    double p_k = std::exp(-lambda + mode*std::log(lambda)
-                          - lgamma_no_signgam(mode + 1.));
+    double p_k;
+    if (mode == 0) {
+        // the same value without log and lgamma, the common case (a block's
+        // mean below 1): 0*log(lambda) is +-0 for lambda > 0, which leaves
+        // -lambda as it is, and lgamma(1) is the same number every time
+        static const double lgamma_1 = lgamma_no_signgam(1.);
+        p_k = std::exp(-lambda - lgamma_1);
+    } else {
+        p_k = std::exp(-lambda + mode*std::log(lambda)
+                       - lgamma_no_signgam(mode + 1.));
+    }
     double cdf_k = (mode == 0) ? p_k : gsl_cdf_poisson_P(mode, lambda);
     long k = mode;
     if (u <= cdf_k) {

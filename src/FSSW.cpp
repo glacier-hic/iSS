@@ -16,7 +16,9 @@
 #include <iomanip>
 #include <vector>
 #include <array>
+#include <cstring>
 #include <limits>
+#include <unordered_map>
 
 #include "zlib.h"
 #include "data_struct.h"
@@ -884,11 +886,82 @@ void FSSW::prepare_cell_yield_inputs() {
         }
     }
     cellYieldInputsReady_ = true;
+
+    // the cells' distinct states, bit for bit: (T, mu_B, mu_S, mu_Q) and,
+    // when they are cached, the delta f coefficients (a cell's yield depends
+    // on nothing else but dsigma.u and Pi); numbered in the order of their
+    // first cell (per-species chemical potentials, PCE: not then)
+    cellStatesReady_ = false;
+    cell_state_.clear();
+    state_T_.clear();
+    state_muB_.clear();
+    state_muS_.clear();
+    state_muQ_.clear();
+    state_first_cell_.clear();
+    if (flag_PCE_ != 1 && FO_length > 0
+            && FO_length < static_cast<long>(UINT32_MAX)) {
+        struct Key {
+            uint32_t w[4 + 2*kMaxVisCoeffs_];
+            bool operator==(const Key &o) const {
+                return std::memcmp(w, o.w, sizeof w) == 0;
+            }
+        };
+        struct KeyHash {
+            size_t operator()(const Key &k) const {
+                uint64_t h = 1469598103934665603ULL;
+                for (uint32_t x : k.w) {
+                    h = (h ^ x)*1099511628211ULL;
+                }
+                return static_cast<size_t>(h);
+            }
+        };
+        std::unordered_map<Key, uint32_t, KeyHash> index;
+        cell_state_.resize(FO_length);
+        for (long l = 0; l < FO_length; l++) {
+            Key k;
+            std::memcpy(&k.w[0], &cell_T_[l], 4);
+            std::memcpy(&k.w[1], &cell_muB_[l], 4);
+            std::memcpy(&k.w[2], &cell_muS_[l], 4);
+            std::memcpy(&k.w[3], &cell_muQ_[l], 4);
+            if (cellVisCoeffsReady_) {
+                std::memcpy(&k.w[4], &cellVisCoeffs_[l*kMaxVisCoeffs_],
+                            kMaxVisCoeffs_*sizeof(double));
+            } else {
+                std::memset(&k.w[4], 0, kMaxVisCoeffs_*sizeof(double));
+            }
+            auto it = index.find(k);
+            if (it == index.end()) {
+                const uint32_t u = static_cast<uint32_t>(state_T_.size());
+                it = index.emplace(k, u).first;
+                state_first_cell_.push_back(l);
+                state_T_.push_back(cell_T_[l]);
+                state_muB_.push_back(cell_muB_[l]);
+                state_muS_.push_back(cell_muS_[l]);
+                state_muQ_.push_back(cell_muQ_[l]);
+            }
+            cell_state_[l] = it->second;
+        }
+        cellStatesReady_ = true;
+    }
 }
 
 
 void FSSW::release_cell_yield_inputs() {
     cellYieldInputsReady_ = false;
+    cellStatesReady_ = false;
+    std::vector<uint32_t>().swap(cell_state_);
+    std::vector<float>().swap(state_T_);
+    std::vector<float>().swap(state_muB_);
+    std::vector<float>().swap(state_muS_);
+    std::vector<float>().swap(state_muQ_);
+    std::vector<long>().swap(state_first_cell_);
+    std::vector<std::array<double, 6>>().swap(state_results_);
+    std::vector<double>().swap(state_r0_);
+    std::vector<double>().swap(state_bracket_);
+    std::vector<double>().swap(state_v0_);
+    std::vector<std::vector<double>>().swap(species_cdf_);
+    std::vector<double>().swap(species_cdf_sum_);
+    stateTermsReady_ = false;
     std::vector<float>().swap(cell_dsigma_u_);
     std::vector<float>().swap(cell_T_);
     std::vector<float>().swap(cell_muB_);
@@ -925,6 +998,107 @@ void FSSW::calculate_dN_dxtdy_for_one_particle_species(
 }
 
 
+void FSSW::fill_state_results(const std::vector<int> &species_idx) {
+// calculate_dN_analytic depends on the cell only through (T, mu_B, mu_S,
+// mu_Q): evaluate it once per (state, species of the block) with the
+// arguments the cell loop would pass; the same function of the same
+// arguments, so the same results
+    const int n_species = static_cast<int>(species_idx.size());
+    const long n_states = static_cast<long>(state_T_.size());
+    state_results_.resize(static_cast<size_t>(n_states)*n_species);
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (long u = 0; u < n_states; u++) {
+        const float muB = state_muB_[u];
+        const float muS = state_muS_[u];
+        const float muQ = state_muQ_[u];
+        const double temp = state_T_[u];
+        for (int s = 0; s < n_species; s++) {
+            const particle_info *particle = &particles[species_idx[s]];
+            const int baryon  = particle->baryon;
+            const int strange = particle->strange;
+            const int charge  = particle->charge;
+            double mu = baryon*muB + strange*muS + charge*muQ;
+            std::array<double, 6> &res =
+                state_results_[static_cast<size_t>(u)*n_species + s];
+            res.fill(0.0);
+            calculate_dN_analytic(particle, mu, temp, res);
+        }
+    }
+}
+
+
+bool FSSW::prepare_state_terms(const std::vector<int> &species_idx) {
+// The terms of every (state, species of the block) that the yield combines
+// with a cell's dsigma.u and Pi (yield_by_state), from fill_state_results'
+// table. false: the yield needs more than the state (no states, delta f
+// coefficients not cached, diffusion delta f, PCE); the caller then uses the
+// general loop.
+    stateTermsReady_ = false;
+    if (!(cellYieldInputsReady_ && cellStatesReady_ && cellVisCoeffsReady_
+          && !bINCLUDE_DIFFUSION_DELTAF && flag_PCE_ != 1)) {
+        return false;
+    }
+    // (fill_state_results(species_idx) must have run for this block)
+    const int n_species = static_cast<int>(species_idx.size());
+    const long n_states = static_cast<long>(state_T_.size());
+    const int kind = bulk_deltaf_kind_;
+    const bool bulk = bINCLUDE_BULK_DELTAF;
+    const double unit_factor = 1.0/pow(hbarC, 3);  // unit: convert to unitless
+    term_n_species_ = n_species;
+    term_up_.resize(n_species);
+    for (int s = 0; s < n_species; s++) {
+        const int degen = particles[species_idx[s]].gspin;
+        const double prefactor = degen/(2.*M_PI*M_PI);
+        term_up_[s] = unit_factor*prefactor;
+    }
+    state_r0_.resize(static_cast<size_t>(n_states)*n_species);
+    state_bracket_.resize(static_cast<size_t>(n_states)*n_species);
+    state_v0_.resize(n_states);
+    #pragma omp parallel for schedule(static)
+    for (long u = 0; u < n_states; u++) {
+        const double *visCoefficients =
+            &cellVisCoeffs_[state_first_cell_[u]*kMaxVisCoeffs_];
+        state_v0_[u] = visCoefficients[0];
+        for (int s = 0; s < n_species; s++) {
+            const size_t k = static_cast<size_t>(u)*n_species + s;
+            const std::array<double, 6> &results_ptr = state_results_[k];
+            const particle_info *particle = &particles[species_idx[s]];
+            const int baryon  = particle->baryon;
+            const int strange = particle->strange;
+            const int charge  = particle->charge;
+            const double mass = particle->mass;
+            state_r0_[k] = results_ptr[0];
+            double bracket = 0.;
+            if (bulk) {
+                if (kind == 1 || kind == 21) {
+                    bracket = (- visCoefficients[1]*results_ptr[1]
+                               + results_ptr[2]);
+                } else if (kind == 11) {
+                    bracket = (  results_ptr[1]*mass*mass*visCoefficients[0]
+                               + results_ptr[2]*baryon*visCoefficients[1]
+                               + results_ptr[3]*visCoefficients[2]);
+                } else if (kind == 20) {
+                    bracket = (  results_ptr[1]*mass*mass*visCoefficients[2]
+                               + results_ptr[2]*(  baryon*visCoefficients[3]
+                                                 + strange*visCoefficients[4]
+                                                 + charge*visCoefficients[5])
+                               + results_ptr[3]*(  visCoefficients[1]
+                                                 - visCoefficients[2]));
+                }
+            }
+            state_bracket_[k] = bracket;
+        }
+    }
+    term_bulk_ = bulk;
+    term_bulk_as_is_ = (kind == 21 || kind == 20 || kind == 11 || kind == 0);
+    term_kind_1_21_ = bulk && (kind == 1 || kind == 21);
+    term_kind_11_20_ = bulk && (kind == 11 || kind == 20);
+    term_reg_ = flagRegVisYield_;
+    stateTermsReady_ = true;
+    return true;
+}
+
+
 void FSSW::calculate_dN_dxtdy_for_species_block(
         const std::vector<int> &species_idx, double *__restrict__ dN_out,
         double *block_yield_out) {
@@ -958,6 +1132,46 @@ void FSSW::calculate_dN_dxtdy_for_species_block(
         species[s].charge    = particle->charge;
         species[s].mass      = particle->mass;
         species[s].prefactor = degen/(2.*M_PI*M_PI);
+    }
+
+    const bool by_state = packed_inputs && cellStatesReady_;
+    if (by_state) {
+        fill_state_results(species_idx);
+    }
+
+    // With the delta f coefficients in the states too, everything but
+    // dsigma.u and Pi is a function of (state, species): its terms once per
+    // (state, species) (prepare_state_terms), then per species a loop over
+    // the cells without branches (yield_by_state).
+    if (by_state && prepare_state_terms(species_idx)) {
+        for (int s = 0; s < n_species; s++) {
+            double *__restrict__ out = dN_out + static_cast<size_t>(s)*FO_length;
+            #pragma omp parallel for schedule(static)
+            for (long l = 0; l < FO_length; l++) {
+                out[l] = yield_by_state(s, l);
+            }
+        }
+        if (block_yield_out != nullptr) {
+            const long n_blocks = static_cast<long>(block_word_.size());
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (long ob = 0; ob < n_blocks; ob++) {
+                for (int s = 0; s < n_species; s++) {
+                    const double *dN_s = dN_out + static_cast<size_t>(s)*FO_length;
+                    double block_yield = 0.;
+                    for (long l = block_start_[ob]; l < block_start_[ob + 1]; l++) {
+                        block_yield += dN_s[l];
+                    }
+                    block_yield_out[s*n_blocks + ob] = block_yield;
+                }
+            }
+        }
+        sw.toc();
+        if (AMOUNT_OF_OUTPUT > 2) {
+            cout << endl << " -- calculate_dN_dxtdy_for_species_block (by "
+                 << "state) finished in " << sw.takeTime() << " seconds."
+                 << endl;
+        }
+        return;
     }
 
     // Every cell writes only its own dN_dxtdy elements, so the cells can be
@@ -1066,23 +1280,29 @@ void FSSW::calculate_dN_dxtdy_for_species_block(
             const int charge  = species[s].charge;
             const double mass = species[s].mass;
             const double prefactor = species[s].prefactor;
-            std::array<double, 6> &results_ptr = results[s];
+            const std::array<double, 6> *results_of_cell;
+            if (by_state) {
+                results_of_cell = &state_results_[
+                    static_cast<size_t>(cell_state_[l])*n_species + s];
+            } else {
+                double mu = baryon*muB + strange*muS + charge*muQ;
+                if (flag_PCE_ == 1) {
+                    double mu_PCE = surf->particle_mu_PCE[species_idx[s]];
+                    mu += mu_PCE;
+                }
+
+                // calculate dN / (dxt dy)
+                if (!(mu == last_mu[s] && temp == last_temp[s])) {
+                    calculate_dN_analytic(particle, mu, temp, results[s]);
+                    last_mu[s] = mu;
+                    last_temp[s] = temp;
+                }
+                results_of_cell = &results[s];
+            }
+            const std::array<double, 6> &results_ptr = *results_of_cell;
 
             // calculate dN / (dxt dy) for all particles
             double total_N = 0;
-
-            double mu = baryon*muB + strange*muS + charge*muQ;
-            if (flag_PCE_ == 1) {
-                double mu_PCE = surf->particle_mu_PCE[species_idx[s]];
-                mu += mu_PCE;
-            }
-
-            // calculate dN / (dxt dy)
-            if (!(mu == last_mu[s] && temp == last_temp[s])) {
-                calculate_dN_analytic(particle, mu, temp, results_ptr);
-                last_mu[s] = mu;
-                last_temp[s] = temp;
-            }
 
             double N_eq = unit_factor*prefactor*dsigma_dot_u*results_ptr[0];
 
@@ -1396,6 +1616,63 @@ void FSSW::sample_using_dN_dxtdy_4all_particles_conventional() {
             continue;
         }
 
+        // by state (yield_by_state): uncorrelated, the yields and the
+        // inverse CDFs in one pass; correlated, the yields when they are
+        // needed, never all of them stored. The same values either way.
+        bool by_state = false;
+        if (cellYieldInputsReady_ && cellStatesReady_) {
+            fill_state_results(block_species);
+            by_state = prepare_state_terms(block_species);
+        }
+        if (by_state && !correlated_sampling_) {
+            sample_species_block_fused(block_species, block_n);
+            block_species.clear();
+            block_n.clear();
+            continue;
+        }
+        if (by_state && correlated_sampling_) {
+            const long n_blocks = static_cast<long>(block_word_.size());
+            const int n_sp = static_cast<int>(block_species.size());
+            block_yield_.resize(static_cast<size_t>(n_sp)*n_blocks);
+            // every species' block yield, the species' sums interleaved cell
+            // by cell (each in the cells' order: the same sums)
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (long ob = 0; ob < n_blocks; ob++) {
+                switch (n_sp) {
+                    case 8: block_yields_by_state<8>(ob, n_blocks); break;
+                    case 7: block_yields_by_state<7>(ob, n_blocks); break;
+                    case 6: block_yields_by_state<6>(ob, n_blocks); break;
+                    case 5: block_yields_by_state<5>(ob, n_blocks); break;
+                    case 4: block_yields_by_state<4>(ob, n_blocks); break;
+                    case 3: block_yields_by_state<3>(ob, n_blocks); break;
+                    case 2: block_yields_by_state<2>(ob, n_blocks); break;
+                    default: block_yields_by_state<1>(ob, n_blocks); break;
+                }
+            }
+            for (size_t sp = 0; sp < block_species.size(); sp++) {
+                const int idx = block_species[sp];
+                if (echoLevel_ > 0) {
+                    messager_ << "Index: " << block_n[sp] << ", Name: "
+                              << particles[idx].name
+                              << ", Monte-carlo index: "
+                              << particles[idx].monval;
+                    messager_.flush("info");
+                }
+            }
+            if (workers_.size() > 1) {
+                sample_species_group_correlated(block_species, nullptr);
+            } else {
+                for (int sp = 0; sp < n_sp; sp++) {
+                    sample_one_species_correlated(block_species[sp], nullptr,
+                                                  &block_yield_[sp*n_blocks],
+                                                  sp);
+                }
+            }
+            block_species.clear();
+            block_n.clear();
+            continue;
+        }
+
         dN_block_.resize(block_species.size()*FO_length);
         if (correlated_sampling_) {
             block_yield_.resize(block_species.size()*block_word_.size());
@@ -1456,11 +1733,75 @@ void FSSW::sample_using_dN_dxtdy_4all_particles_conventional() {
 }
 
 
+void FSSW::sample_species_block_fused(const std::vector<int> &species_idx,
+                                      const std::vector<int> &block_n) {
+// The uncorrelated sampling of a block of species with their yields by state
+// (prepare_state_terms): every species' inverse CDF over the cells built
+// with its yields in one pass, as RandomVariable1DArray::build builds it
+// from them (each value below zero taken as zero, the running sum in the
+// cells' order), the species on threads; then the species sampled one
+// after the other, so the random draws come in the same order.
+    const int n_sp = static_cast<int>(species_idx.size());
+    if (static_cast<int>(species_cdf_.size()) < n_sp) species_cdf_.resize(n_sp);
+    species_cdf_sum_.assign(n_sp, 0.);
+    for (int sp = 0; sp < n_sp; sp++) species_cdf_[sp].resize(FO_length + 1);
+    // Each running sum is a chain of dependent additions, so one species per
+    // thread waits on the adder: a thread runs the sums of K species at once,
+    // cell by cell (each in its own order, so the same sums), K from the
+    // species per thread
+#ifdef _OPENMP
+    const int n_threads = std::max(1, omp_get_max_threads());
+#else
+    const int n_threads = 1;
+#endif
+    const int per = (n_sp + n_threads - 1)/n_threads;
+    const int K = per >= 8 ? 8 : per >= 4 ? 4 : per >= 2 ? 2 : 1;
+    const int n_groups = (n_sp + K - 1)/K;
+    #pragma omp parallel for schedule(static, 1)
+    for (int g = 0; g < n_groups; g++) {
+        const int s0 = g*K;
+        const int n_k = std::min(K, n_sp - s0);
+        switch (n_k) {
+            case 8: build_cdfs_by_state<8>(s0); break;
+            case 7: build_cdfs_by_state<7>(s0); break;
+            case 6: build_cdfs_by_state<6>(s0); break;
+            case 5: build_cdfs_by_state<5>(s0); break;
+            case 4: build_cdfs_by_state<4>(s0); break;
+            case 3: build_cdfs_by_state<3>(s0); break;
+            case 2: build_cdfs_by_state<2>(s0); break;
+            default: build_cdfs_by_state<1>(s0); break;
+        }
+    }
+    for (int sp = 0; sp < n_sp; sp++) {
+        const int idx = species_idx[sp];
+        if (echoLevel_ > 0) {
+            messager_ << "Index: " << block_n[sp] << ", Name: "
+                      << particles[idx].name
+                      << ", Monte-carlo index: " << particles[idx].monval;
+            messager_.flush("info");
+        }
+        RandomVariable1DArray rand1D(species_cdf_[sp], FO_length,
+                                     species_cdf_sum_[sp], ran_gen_ptr);
+        sample_one_species_from_cdf(idx, rand1D);
+    }
+}
+
+
 void FSSW::sample_one_species_conventional(const int real_particle_idx,
                                            const double *dN_cell) {
 // One species from its yield dN_cell[l] in every cell: per sample a
 // multiplicity, per hadron its cell from the inverse CDF over all cells,
 // then its momentum.
+    RandomVariable1DArray rand1D(dN_cell, FO_length, ran_gen_ptr,
+                                 invCDF_storage_, 0);
+    sample_one_species_from_cdf(real_particle_idx, rand1D);
+}
+
+
+void FSSW::sample_one_species_from_cdf(const int real_particle_idx,
+                                       RandomVariable1DArray &rand1D) {
+// sample_one_species_conventional with the inverse CDF over the cells built
+// already (from the yields, or with them: sample_species_block_fused)
     const particle_info *particle = &particles[real_particle_idx];
     const double mass = particle->mass;
     const int sign    = particle->sign;
@@ -1470,10 +1811,6 @@ void FSSW::sample_one_species_conventional(const int real_particle_idx,
     const int sampling_model    = paraRdr->getVal("dN_dy_sampling_model");
     const double sampling_para1 = paraRdr->getVal("dN_dy_sampling_para1");
     std::vector<double> visCoeffs_local;
-
-    // prepare the inverse CDF
-    RandomVariable1DArray rand1D(dN_cell, FO_length, ran_gen_ptr,
-                                 invCDF_storage_, 0);
 
     // first get total number of particles
     double dN_dy = rand1D.return_sum();
@@ -1746,7 +2083,8 @@ void FSSW::decay_one_primary(SamplerWorker &w, const iSS_Hadron &primary,
 
 void FSSW::sample_one_species_correlated(const int real_particle_idx,
                                          const double *dN_cell,
-                                         const double *block_yields) {
+                                         const double *block_yields,
+                                         const int s_block) {
     const particle_info *particle = &particles[real_particle_idx];
     const bool decays = decays_on();
     const int n_keep = static_cast<int>(primary_list_.size());
@@ -1765,7 +2103,7 @@ void FSSW::sample_one_species_correlated(const int real_particle_idx,
         sink.primaries = &primary_list_;
         for (long b = 0; b < n_blocks; b++) {
             sample_block_correlated(*workers_[0], sink, particle, dN_cell,
-                                    block_yields[b], b,
+                                    s_block, block_yields[b], b,
                                     seed, n_keep, decays, y_LB, y_RB,
                                     y_factor);
         }
@@ -1811,14 +2149,15 @@ void FSSW::sample_species_group_correlated(
             const long b0 = (k % n_chunks)*kBlocksPerItem_;
             const long b1 = std::min(n_blocks, b0 + kBlocksPerItem_);
             const particle_info *particle = &particles[species_idx[s]];
-            const double *dN_cell = dN_group + s*FO_length;
+            const double *dN_cell = dN_group ? dN_group + s*FO_length
+                                             : nullptr;
             const double *yields = &block_yield_[s*n_blocks];
             ItemOutput &out = item_output_[k];
             out.thread = it;
             out.h0 = w.sink.hadrons.size();
             out.k0 = w.sink.kept.size();
             for (long b = b0; b < b1; b++) {
-                sample_block_correlated(w, w.sink, particle, dN_cell,
+                sample_block_correlated(w, w.sink, particle, dN_cell, s,
                                         yields[b], b,
                                         seed, n_keep, decays, y_LB, y_RB,
                                         y_factor);
@@ -1846,7 +2185,7 @@ void FSSW::sample_species_group_correlated(
 
 void FSSW::sample_block_correlated(SamplerWorker &w, BlockSink &sink_in,
                                    const particle_info *particle,
-                                   const double *dN_cell,
+                                   const double *dN_cell, const int s_block,
                                    const double block_yield, const long b,
                                    const uint32_t seed, const int n_keep,
                                    const bool decays, const double y_LB,
@@ -1867,7 +2206,8 @@ void FSSW::sample_block_correlated(SamplerWorker &w, BlockSink &sink_in,
     // the yields are in block order (cell_order_): the block's are
     // dN_cell[j0, j0 + n_cells); block_yield is their sum in the cells'
     // order (calculate_dN_dxtdy_for_species_block)
-    const double *dN_block = dN_cell + j0;
+    // (dN_cell nullptr: the yields by state, yield_by_state(s_block, .))
+    const double *dN_block = dN_cell ? dN_cell + j0 : nullptr;
     if (block_yield <= 0.) return;
     const uint32_t w0 = block_word_[b][0], w1 = block_word_[b][1];
 
@@ -1879,7 +2219,7 @@ void FSSW::sample_block_correlated(SamplerWorker &w, BlockSink &sink_in,
     block_cdf.resize(n_cells);
     double running = 0.;
     for (long j = 0; j < n_cells; j++) {
-        running += dN_block[j];
+        running += dN_block ? dN_block[j] : yield_by_state(s_block, j0 + j);
         block_cdf[j] = running;
     }
     if (n_hadrons > static_cast<long>(kPhiloxIndexMask)) {
