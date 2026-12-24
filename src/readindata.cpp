@@ -899,17 +899,30 @@ void read_FOdata::regulate_surface_cells(std::vector<FO_surf> &surf_ptr) {
     if (regulateEOS_) {
         messager.info("Regulate local temperature with pure HRG EoS.");
     }
+    regulate_cells(surf_ptr.data(), static_cast<long>(surf_ptr.size()));
+}
 
+
+void read_FOdata::regulate_cells(FO_surf *cells, const long n_cells) {
     // every cell on its own: in parallel, the same arithmetic per cell
-    const long n_cells = static_cast<long>(surf_ptr.size());
     #pragma omp parallel for schedule(static)
     for (long icell = 0; icell < n_cells; icell++) {
-        FO_surf &surf_i = surf_ptr[icell];
+        regulate_cell(cells[icell]);
+    }
+}
+
+
+void read_FOdata::regulate_cell(FO_surf &surf_i) {
+    {
         double pi_init[4][4];
         double pi_reg[4][4];
         double u_flow[4];
         if (regulateEOS_) {
-            std::vector<float> eosVar;    // {P, T, muB, muS, muQ}
+            // one per thread, emptied for every cell (getValuesFromHRGEOS
+            // then fills in five zeros as for a new one): no allocation
+            // per cell
+            static thread_local std::vector<float> eosVar;
+            eosVar.clear();               // {P, T, muB, muS, muQ}
             std::vector<double> visCoefficients;
             int status = -1;
             if (iEOS_MUSIC_ == 20) {

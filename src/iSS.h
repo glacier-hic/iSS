@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <functional>
 
 #include "data_struct.h"
 #include "ParameterReader.h"
@@ -23,6 +24,12 @@ class iSS {
 
     std::vector<FO_surf> FOsurf_array_;
     std::vector<FO_surf_LRF> FOsurf_LRF_array_;
+    //! The last surface's boosted cells, which clear() sets aside for
+    //! getSurfaceCellsFromSource: it writes the next surface over them
+    //! instead of constructing a million cells one by one (~25 ms). The
+    //! same memory as the capacity FOsurf_LRF_array_ kept before.
+    std::vector<FO_surf_LRF> FOsurf_LRF_spare_;
+    bool spare_LRF_cells_ = false;
     std::vector<float> FOsurf_Tmunu_;
     std::vector<float> FOsurf_Q_;
     std::shared_ptr<RandomUtil::Random> ran_gen_ptr_;
@@ -61,6 +68,16 @@ class iSS {
     int shell();
     int read_in_FO_surface();
     void getSurfaceCellFromJETSCAPE(std::vector<FO_surf> &FOsurf_arr);
+    //! The same from a source of cells instead of an array: cell_at(i, cell)
+    //! writes cell i of the n_cells of the surface into a cell that was
+    //! reset (any thread, any order).  Each cell goes through the steps of
+    //! getSurfaceCellFromJETSCAPE at once, so the sampler gets the same
+    //! cells in the same order and no array of the whole surface is built;
+    //! where a step needs the whole surface (the checks, partial chemical
+    //! equilibrium, a sampler that reads the cells unboosted, or
+    //! ISS_SURFACE_ARRAY=1) the array is built and handed on as before.
+    void getSurfaceCellsFromSource(
+        long n_cells, const std::function<void(long, FO_surf &)> &cell_at);
     int generate_samples();
     void compute_spin_polarization();
 
@@ -113,6 +130,11 @@ class iSS {
 
     // this function transform all the variables to local rest frame of the
     // fluid cell and trasform them to the t-z coordinate
+    //! FOsurf_LRF_array_ emptied, with the storage clear() set aside back
+    //! in it (for the surfaces that do not come from a source of cells)
+    void empty_LRF_array();
+    bool cell_to_local_rest_frame(const FO_surf &surf_i,
+                                  FO_surf_LRF &surf_LRF_i) const;
     void transform_to_local_rest_frame(
                 std::vector<FO_surf> &FOsurf_ptr,
                 std::vector<FO_surf_LRF> &FOsurf_LRF_ptr);

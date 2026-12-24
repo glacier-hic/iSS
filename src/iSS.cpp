@@ -1,5 +1,7 @@
 
 #include <memory>
+#include <algorithm>
+#include <cstdlib>
 #include <iomanip>
 
 #include "Table.h"
@@ -37,6 +39,10 @@ iSS::~iSS() {
 
 void iSS::clear() {
     FOsurf_array_.clear();
+    if (spare_LRF_cells_ && !FOsurf_LRF_array_.empty()) {
+        // kept as they are for the next surface from a source of cells
+        FOsurf_LRF_spare_.swap(FOsurf_LRF_array_);
+    }
     FOsurf_LRF_array_.clear();
     FOsurf_Tmunu_.clear();
     // the decay channels are allocated by read_FOdata::read_resonances_list
@@ -101,9 +107,19 @@ void iSS::perform_checks() {
 }
 
 
+void iSS::empty_LRF_array() {
+    spare_LRF_cells_ = false;
+    if (FOsurf_LRF_spare_.capacity() > FOsurf_LRF_array_.capacity()) {
+        FOsurf_LRF_array_.swap(FOsurf_LRF_spare_);
+    }
+    std::vector<FO_surf_LRF>().swap(FOsurf_LRF_spare_);
+    FOsurf_LRF_array_.clear();
+}
+
+
 void iSS::getSurfaceCellFromJETSCAPE(std::vector<FO_surf> &FOsurf_arr) {
     FOsurf_array_.clear();
-    FOsurf_LRF_array_.clear();
+    empty_LRF_array();
 
     echoLevel_ = paraRdr_ptr->getVal("JSechoLevel", 1);
     read_FOdata freeze_out_data(paraRdr_ptr, path_, table_path_,
@@ -136,7 +152,148 @@ void iSS::getSurfaceCellFromJETSCAPE(std::vector<FO_surf> &FOsurf_arr) {
 }
 
 
+void iSS::getSurfaceCellsFromSource(
+        const long n_cells,
+        const std::function<void(long, FO_surf &)> &cell_at) {
+    echoLevel_ = paraRdr_ptr->getVal("JSechoLevel", 1);
+    read_FOdata freeze_out_data(paraRdr_ptr, path_, table_path_,
+                                particle_table_path_);
+    // ISS_SURFACE_ARRAY=1: the array of the whole surface, as before
+    const char *env = getenv("ISS_SURFACE_ARRAY");
+    if (   (env != nullptr && env[0] == '1') || echoLevel_ > 0
+        || paraRdr_ptr->getVal("perform_checks", 0) == 1
+        || paraRdr_ptr->getVal("MC_sampling") != 4
+        || freeze_out_data.chemical_potentials_per_cell()) {
+        std::vector<FO_surf> cells(n_cells);
+        #pragma omp parallel for schedule(static)
+        for (long i = 0; i < n_cells; i++) {
+            cell_at(i, cells[i]);
+        }
+        getSurfaceCellFromJETSCAPE(cells);
+        return;
+    }
+
+    FOsurf_array_.clear();
+    // the cells clear() set aside: the first n_cells places are written
+    // over below, so only the difference in number is constructed here
+    if (FOsurf_LRF_spare_.size() > FOsurf_LRF_array_.size()) {
+        FOsurf_LRF_array_.swap(FOsurf_LRF_spare_);
+    }
+    std::vector<FO_surf_LRF>().swap(FOsurf_LRF_spare_);
+    spare_LRF_cells_ = true;
+    messager << "total number of cells: " << n_cells;
+    messager.flush("info");
+    if (n_cells == 0) {
+        messager << "No freeze-out fluid cell, exit now ...";
+        messager.flush("Warning");
+    }
+
+    afterburner_type_ = freeze_out_data.get_afterburner_type();
+    // no cell has chemical potentials of its own with these EOSs: this
+    // reads the particle list
+    std::vector<FO_surf> no_cells;
+    freeze_out_data.read_in_chemical_potentials(no_cells, particle_);
+    flag_PCE_ = freeze_out_data.get_flag_PCE();
+    if (flag_PCE_ != 0) {
+        messager << "iSS::getSurfaceCellsFromSource: this EOS needs the "
+                 << "whole surface at once";
+        messager.flush("error");
+        exit(1);
+    }
+
+    // regulate_surface_cells' message, once for the surface
+    if (paraRdr_ptr->getVal("regulateEOS", 0) == 1) {
+        messager.info("Regulate local temperature with pure HRG EoS.");
+    }
+    // Every thread takes a run of consecutive cells, in thread order, and
+    // each cell through the three steps at once: written by the source,
+    // regulated, boosted. A thread writes the cells it keeps side by side
+    // from its run's first place in the array, which leaves a gap behind
+    // every run that dropped cells; the runs are then moved down over the
+    // gaps, so the array holds the kept cells in the surface's order.
+    FOsurf_LRF_array_.resize(n_cells);
+    FO_surf_LRF *lrf = FOsurf_LRF_array_.data();
+    int n_threads = 1;
+#ifdef _OPENMP
+    n_threads = omp_get_max_threads();
+#endif
+    std::vector<long> run_first(n_threads, 0);
+    std::vector<long> run_kept(n_threads, 0);
+    int n_runs = 1;
+    #pragma omp parallel num_threads(n_threads)
+    {
+        int n_team = 1;
+        int i_thread = 0;
+#ifdef _OPENMP
+        n_team = omp_get_num_threads();
+        i_thread = omp_get_thread_num();
+#endif
+        const long first = n_cells*i_thread/n_team;
+        const long last = n_cells*(i_thread + 1)/n_team;
+        long kept = 0;
+        for (long i = first; i < last; i++) {
+            FO_surf cell = FO_surf();
+            cell_at(i, cell);
+            freeze_out_data.regulate_cell(cell);
+            FO_surf_LRF cell_LRF;
+            if (cell_to_local_rest_frame(cell, cell_LRF)) {
+                lrf[first + kept] = std::move(cell_LRF);
+                kept++;
+            }
+        }
+        run_first[i_thread] = first;
+        run_kept[i_thread] = kept;
+        #pragma omp single
+        n_runs = n_team;
+    }
+
+    // Run r moves down by the cells dropped before it, onto the place
+    // where the last cells of run r-1 still lie. So every run first sets
+    // its last cells aside (as many as it moves down by), then all runs
+    // move the rest down, then the cells set aside follow: no run then
+    // writes where another still reads, and the runs can move at once.
+    std::vector<long> run_dest(n_runs, 0);
+    for (int r = 1; r < n_runs; r++) {
+        run_dest[r] = run_dest[r - 1] + run_kept[r - 1];
+    }
+    const long n_kept = (  n_runs > 0
+                         ? run_dest[n_runs - 1] + run_kept[n_runs - 1] : 0);
+    std::vector<std::vector<FO_surf_LRF>> aside(n_runs);
+    #pragma omp parallel num_threads(n_threads)
+    {
+        #pragma omp for schedule(static, 1)
+        for (int r = 1; r < n_runs; r++) {
+            const long shift = run_first[r] - run_dest[r];
+            const long n_aside = std::min(shift, run_kept[r]);
+            FO_surf_LRF *run = lrf + run_first[r];
+            aside[r].assign(
+                std::make_move_iterator(run + run_kept[r] - n_aside),
+                std::make_move_iterator(run + run_kept[r]));
+        }
+        #pragma omp for schedule(static, 1)
+        for (int r = 1; r < n_runs; r++) {
+            const long n_move = (  run_kept[r]
+                                 - static_cast<long>(aside[r].size()));
+            if (run_first[r] == run_dest[r]) continue;
+            std::move(lrf + run_first[r], lrf + run_first[r] + n_move,
+                      lrf + run_dest[r]);
+        }
+        #pragma omp for schedule(static, 1)
+        for (int r = 1; r < n_runs; r++) {
+            const long n_aside = static_cast<long>(aside[r].size());
+            std::move(aside[r].begin(), aside[r].end(),
+                      lrf + run_dest[r] + run_kept[r] - n_aside);
+            std::vector<FO_surf_LRF>().swap(aside[r]);
+        }
+    }
+    FOsurf_LRF_array_.resize(n_kept);
+}
+
+
 int iSS::read_in_FO_surface() {
+    // no cells set aside for a surface from a file
+    spare_LRF_cells_ = false;
+    std::vector<FO_surf_LRF>().swap(FOsurf_LRF_spare_);
     echoLevel_ = paraRdr_ptr->getVal("JSechoLevel", 1);
     std::vector<FO_surf> FOsurf_temp;
     read_FOdata freeze_out_data(paraRdr_ptr, path_, table_path_,
@@ -226,6 +383,132 @@ int iSS::generate_samples() {
 }
 
 
+//! One cell boosted to its local rest frame, in the t-z coordinates. false:
+//! the cell is dropped (its dsigma^0 is negative there) and surf_LRF_i is
+//! not to be used.
+bool iSS::cell_to_local_rest_frame(const FO_surf &surf_i,
+                                   FO_surf_LRF &surf_LRF_i) const {
+    surf_LRF_i.tau = surf_i.tau;
+    surf_LRF_i.xpt = surf_i.xpt;
+    surf_LRF_i.ypt = surf_i.ypt;
+    surf_LRF_i.eta = surf_i.eta;
+    surf_LRF_i.Edec = surf_i.Edec;
+    surf_LRF_i.Tdec = surf_i.Tdec;
+    surf_LRF_i.Pdec = surf_i.Pdec;
+    surf_LRF_i.Bn = surf_i.Bn;
+    surf_LRF_i.muB = surf_i.muB;
+    surf_LRF_i.muS = surf_i.muS;
+    surf_LRF_i.muQ = surf_i.muQ;
+    surf_LRF_i.bulkPi = surf_i.bulkPi;
+    surf_LRF_i.particle_mu_PCE = surf_i.particle_mu_PCE;
+    surf_LRF_i.visCoeffs = surf_i.visCoeffs;
+    float cosh_eta = cosh(surf_i.eta);
+    float sinh_eta = sinh(surf_i.eta);
+    float ut = surf_i.u0*cosh_eta + surf_i.u3*sinh_eta;
+    float uz = surf_i.u3*cosh_eta + surf_i.u0*sinh_eta;
+    float ux = surf_i.u1;
+    float uy = surf_i.u2;
+    surf_LRF_i.u_tz[0] = ut;
+    surf_LRF_i.u_tz[1] = ux;
+    surf_LRF_i.u_tz[2] = uy;
+    surf_LRF_i.u_tz[3] = uz;
+    double LorentzBoost[4][4] = {
+        {ut, -ux, -uy, -uz},
+        {-ux, 1. + ux*ux/(ut + 1.), ux*uy/(ut + 1.), ux*uz/(ut + 1.)},
+        {-uy, ux*uy/(ut + 1.), 1. + uy*uy/(ut + 1.), uy*uz/(ut + 1.)},
+        {-uz, ux*uz/(ut + 1.), uy*uz/(ut + 1.), 1. + uz*uz/(ut + 1.)}
+    };
+    Vec4 da_upper = {
+        surf_i.tau*surf_i.da0*cosh_eta - surf_i.da3*sinh_eta,
+        -surf_i.tau*surf_i.da1,
+        -surf_i.tau*surf_i.da2,
+        -surf_i.da3*cosh_eta + surf_i.tau*surf_i.da0*sinh_eta};
+    Vec4 da_LRF = {0., 0., 0., 0.};
+    //double udotdsimga = surf_i.tau*(
+    //    surf_i.u0*surf_i.da0 + surf_i.u1*surf_i.da1 + surf_i.u2*surf_i.da2
+    //    + surf_i.u3*surf_i.da3/surf_i.tau);
+    //double udotdsimga2 = (ut*da_upper[0] - ux*da_upper[1]
+    //                      - uy*da_upper[2] - uz*da_upper[3]);
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            da_LRF[i] += LorentzBoost[i][j]*da_upper[j];
+        }
+        if (i == 0) {
+            surf_LRF_i.da_mu_LRF[i] = da_LRF[i];
+        } else {
+            surf_LRF_i.da_mu_LRF[i] = -da_LRF[i];
+        }
+    }
+    if (surf_LRF_i.da_mu_LRF[0] < 0) return false;
+    //cout << "check: " << udotdsimga << "  " << udotdsimga2 << "  "
+    //     << surf_i.da_mu_LRF[0] << endl;
+
+    // transform the diffusion current
+    Vec4 qmu_tz = {
+        surf_i.qmu0*cosh_eta + surf_i.qmu3*sinh_eta,
+        surf_i.qmu1,
+        surf_i.qmu2,
+        surf_i.qmu3*cosh_eta + surf_i.qmu0*sinh_eta};
+    Vec4 qmu_LRF = {0., 0., 0., 0.};
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            qmu_LRF[i] += LorentzBoost[i][j]*qmu_tz[j];
+        }
+    }
+    //cout << qmu_LRF[0] << endl;
+    surf_LRF_i.qmuLRF_x = qmu_LRF[1];
+    surf_LRF_i.qmuLRF_y = qmu_LRF[2];
+    surf_LRF_i.qmuLRF_z = qmu_LRF[3];
+
+    // transform the shear stress tensor
+    float pi_tz[4][4];
+    pi_tz[0][0] = (  surf_i.pi00*cosh_eta*cosh_eta
+                   + 2.*surf_i.pi03*cosh_eta*sinh_eta
+                   + surf_i.pi33*sinh_eta*sinh_eta);
+    pi_tz[0][1] = surf_i.pi01*cosh_eta + surf_i.pi13*sinh_eta;
+    pi_tz[0][2] = surf_i.pi02*cosh_eta + surf_i.pi23*sinh_eta;
+    pi_tz[0][3] = (  surf_i.pi00*cosh_eta*sinh_eta
+                   + surf_i.pi03*(cosh_eta*cosh_eta + sinh_eta*sinh_eta)
+                   + surf_i.pi33*sinh_eta*cosh_eta);
+    pi_tz[1][0] = pi_tz[0][1];
+    pi_tz[1][1] = surf_i.pi11;
+    pi_tz[1][2] = surf_i.pi12;
+    pi_tz[1][3] = surf_i.pi01*sinh_eta + surf_i.pi13*cosh_eta;
+    pi_tz[2][0] = pi_tz[0][2];
+    pi_tz[2][1] = surf_i.pi12;
+    pi_tz[2][2] = surf_i.pi22;
+    pi_tz[2][3] = surf_i.pi02*sinh_eta + surf_i.pi23*cosh_eta;
+    pi_tz[3][0] = pi_tz[0][3];
+    pi_tz[3][1] = pi_tz[1][3];
+    pi_tz[3][2] = pi_tz[2][3];
+    pi_tz[3][3] = (  surf_i.pi00*sinh_eta*sinh_eta
+                   + 2.*surf_i.pi03*sinh_eta*cosh_eta
+                   + surf_i.pi33*cosh_eta*cosh_eta);
+    // the five components the samplers read, each the same sum as an
+    // entry of the full boost (the other eleven were computed and
+    // dropped)
+    const int used[5][2] = {{1, 1}, {1, 2}, {1, 3}, {2, 2}, {2, 3}};
+    float pi_LRF[5];
+    for (int k = 0; k < 5; k++) {
+        const int i = used[k][0];
+        const int j = used[k][1];
+        pi_LRF[k] = 0.;
+        for (int a = 0; a < 4; a++) {
+            for (int b = 0; b < 4; b++) {
+                pi_LRF[k] += (LorentzBoost[i][a]*pi_tz[a][b]
+                              *LorentzBoost[b][j]);
+            }
+        }
+    }
+    surf_LRF_i.piLRF_xx = pi_LRF[0];
+    surf_LRF_i.piLRF_xy = pi_LRF[1];
+    surf_LRF_i.piLRF_xz = pi_LRF[2];
+    surf_LRF_i.piLRF_yy = pi_LRF[3];
+    surf_LRF_i.piLRF_yz = pi_LRF[4];
+    return true;
+}
+
+
 // this function transform all the variables to local rest frame of the fluid
 // cell and trasform them to the t-z coordinate
 void iSS::transform_to_local_rest_frame(
@@ -259,122 +542,7 @@ void iSS::transform_to_local_rest_frame(
     for (long icell = 0; icell < n_cells; icell++) {
         const FO_surf &surf_i = FOsurf_ptr[icell];
         FO_surf_LRF surf_LRF_i;
-        surf_LRF_i.tau = surf_i.tau;
-        surf_LRF_i.xpt = surf_i.xpt;
-        surf_LRF_i.ypt = surf_i.ypt;
-        surf_LRF_i.eta = surf_i.eta;
-        surf_LRF_i.Edec = surf_i.Edec;
-        surf_LRF_i.Tdec = surf_i.Tdec;
-        surf_LRF_i.Pdec = surf_i.Pdec;
-        surf_LRF_i.Bn = surf_i.Bn;
-        surf_LRF_i.muB = surf_i.muB;
-        surf_LRF_i.muS = surf_i.muS;
-        surf_LRF_i.muQ = surf_i.muQ;
-        surf_LRF_i.bulkPi = surf_i.bulkPi;
-        surf_LRF_i.particle_mu_PCE = surf_i.particle_mu_PCE;
-        surf_LRF_i.visCoeffs = surf_i.visCoeffs;
-        float cosh_eta = cosh(surf_i.eta);
-        float sinh_eta = sinh(surf_i.eta);
-        float ut = surf_i.u0*cosh_eta + surf_i.u3*sinh_eta;
-        float uz = surf_i.u3*cosh_eta + surf_i.u0*sinh_eta;
-        float ux = surf_i.u1;
-        float uy = surf_i.u2;
-        surf_LRF_i.u_tz[0] = ut;
-        surf_LRF_i.u_tz[1] = ux;
-        surf_LRF_i.u_tz[2] = uy;
-        surf_LRF_i.u_tz[3] = uz;
-        double LorentzBoost[4][4] = {
-            {ut, -ux, -uy, -uz},
-            {-ux, 1. + ux*ux/(ut + 1.), ux*uy/(ut + 1.), ux*uz/(ut + 1.)},
-            {-uy, ux*uy/(ut + 1.), 1. + uy*uy/(ut + 1.), uy*uz/(ut + 1.)},
-            {-uz, ux*uz/(ut + 1.), uy*uz/(ut + 1.), 1. + uz*uz/(ut + 1.)}
-        };
-        Vec4 da_upper = {
-            surf_i.tau*surf_i.da0*cosh_eta - surf_i.da3*sinh_eta,
-            -surf_i.tau*surf_i.da1,
-            -surf_i.tau*surf_i.da2,
-            -surf_i.da3*cosh_eta + surf_i.tau*surf_i.da0*sinh_eta};
-        Vec4 da_LRF = {0., 0., 0., 0.};
-        //double udotdsimga = surf_i.tau*(
-        //    surf_i.u0*surf_i.da0 + surf_i.u1*surf_i.da1 + surf_i.u2*surf_i.da2
-        //    + surf_i.u3*surf_i.da3/surf_i.tau);
-        //double udotdsimga2 = (ut*da_upper[0] - ux*da_upper[1]
-        //                      - uy*da_upper[2] - uz*da_upper[3]);
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                da_LRF[i] += LorentzBoost[i][j]*da_upper[j];
-            }
-            if (i == 0) {
-                surf_LRF_i.da_mu_LRF[i] = da_LRF[i];
-            } else {
-                surf_LRF_i.da_mu_LRF[i] = -da_LRF[i];
-            }
-        }
-        if (surf_LRF_i.da_mu_LRF[0] < 0) continue;
-        //cout << "check: " << udotdsimga << "  " << udotdsimga2 << "  "
-        //     << surf_i.da_mu_LRF[0] << endl;
-
-        // transform the diffusion current
-        Vec4 qmu_tz = {
-            surf_i.qmu0*cosh_eta + surf_i.qmu3*sinh_eta,
-            surf_i.qmu1,
-            surf_i.qmu2,
-            surf_i.qmu3*cosh_eta + surf_i.qmu0*sinh_eta};
-        Vec4 qmu_LRF = {0., 0., 0., 0.};
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                qmu_LRF[i] += LorentzBoost[i][j]*qmu_tz[j];
-            }
-        }
-        //cout << qmu_LRF[0] << endl;
-        surf_LRF_i.qmuLRF_x = qmu_LRF[1];
-        surf_LRF_i.qmuLRF_y = qmu_LRF[2];
-        surf_LRF_i.qmuLRF_z = qmu_LRF[3];
-
-        // transform the shear stress tensor
-        float pi_tz[4][4];
-        pi_tz[0][0] = (  surf_i.pi00*cosh_eta*cosh_eta
-                       + 2.*surf_i.pi03*cosh_eta*sinh_eta
-                       + surf_i.pi33*sinh_eta*sinh_eta);
-        pi_tz[0][1] = surf_i.pi01*cosh_eta + surf_i.pi13*sinh_eta;
-        pi_tz[0][2] = surf_i.pi02*cosh_eta + surf_i.pi23*sinh_eta;
-        pi_tz[0][3] = (  surf_i.pi00*cosh_eta*sinh_eta
-                       + surf_i.pi03*(cosh_eta*cosh_eta + sinh_eta*sinh_eta)
-                       + surf_i.pi33*sinh_eta*cosh_eta);
-        pi_tz[1][0] = pi_tz[0][1];
-        pi_tz[1][1] = surf_i.pi11;
-        pi_tz[1][2] = surf_i.pi12;
-        pi_tz[1][3] = surf_i.pi01*sinh_eta + surf_i.pi13*cosh_eta;
-        pi_tz[2][0] = pi_tz[0][2];
-        pi_tz[2][1] = surf_i.pi12;
-        pi_tz[2][2] = surf_i.pi22;
-        pi_tz[2][3] = surf_i.pi02*sinh_eta + surf_i.pi23*cosh_eta;
-        pi_tz[3][0] = pi_tz[0][3];
-        pi_tz[3][1] = pi_tz[1][3];
-        pi_tz[3][2] = pi_tz[2][3];
-        pi_tz[3][3] = (  surf_i.pi00*sinh_eta*sinh_eta
-                       + 2.*surf_i.pi03*sinh_eta*cosh_eta
-                       + surf_i.pi33*cosh_eta*cosh_eta);
-        float pi_LRF[4][4];
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                pi_LRF[i][j] = 0.;
-                for (int a = 0; a < 4; a++) {
-                    for (int b = 0; b < 4; b++) {
-                        pi_LRF[i][j] += (LorentzBoost[i][a]*pi_tz[a][b]
-                                         *LorentzBoost[b][j]);
-                    }
-                }
-            }
-        }
-        //std::cout << pi_LRF[0][0] << "  " << pi_LRF[0][1] << "  "
-        //          << pi_LRF[0][2] << "  " << pi_LRF[0][3] << std::endl;
-        surf_LRF_i.piLRF_xx = pi_LRF[1][1];
-        surf_LRF_i.piLRF_xy = pi_LRF[1][2];
-        surf_LRF_i.piLRF_xz = pi_LRF[1][3];
-        surf_LRF_i.piLRF_yy = pi_LRF[2][2];
-        surf_LRF_i.piLRF_yz = pi_LRF[2][3];
-
+        if (!cell_to_local_rest_frame(surf_i, surf_LRF_i)) continue;
         out->push_back(surf_LRF_i);
     }
     }   // omp parallel

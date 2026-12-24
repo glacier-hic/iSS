@@ -80,6 +80,17 @@ class read_FOdata {
                                    std::vector<particle_info> &particle,
                                    double** particle_mu);
     void regulate_surface_cells(std::vector<FO_surf> &surf_ptr);
+    //! regulate_surface_cells' work on n_cells cells, without its message
+    void regulate_cells(FO_surf *cells, long n_cells);
+    //! the same for one cell (any thread)
+    void regulate_cell(FO_surf &surf_i);
+    //! True when read_in_chemical_potentials reads values for every cell of
+    //! the surface (the partial-chemical-equilibrium EOSs and the surfaces
+    //! that are not MUSIC's): it then needs the whole surface at once.
+    bool chemical_potentials_per_cell() const {
+        return ((mode != 1 && mode != 2)
+                || (iEOS_MUSIC_ >= 3 && iEOS_MUSIC_ <= 6));
+    }
     void regulate_Wmunu(double u[4], double Wmunu[4][4],
                         double Wmunu_regulated[4][4]);
     int getValuesFromHRGEOS(const double ed, const double nB,
