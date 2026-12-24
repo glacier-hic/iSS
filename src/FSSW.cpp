@@ -24,6 +24,7 @@
 #include "data_struct.h"
 #include "readindata.h"
 #include "FSSW.h"
+#include "BlockYields.h"
 #include <atomic>
 #include <map>
 #include <memory>
@@ -48,6 +49,20 @@ using std::ofstream;
 using std::ifstream;
 using std::setw;
 using iSS_data::hbarC;
+
+namespace {
+
+// ISS_PREPARE_SERIAL=1: the cell blocks by a sort and the states numbered on
+// one thread, as before
+bool prepare_serial_wanted() {
+    static const bool wanted = [] {
+        const char *e = std::getenv("ISS_PREPARE_SERIAL");
+        return (e != nullptr && e[0] != '\0' && e[0] != '0');
+    }();
+    return wanted;
+}
+
+}  // namespace
 
 
 namespace {
@@ -915,9 +930,7 @@ void FSSW::prepare_cell_yield_inputs() {
                 return static_cast<size_t>(h);
             }
         };
-        std::unordered_map<Key, uint32_t, KeyHash> index;
-        cell_state_.resize(FO_length);
-        for (long l = 0; l < FO_length; l++) {
+        const auto key_of = [this](const long l) {
             Key k;
             std::memcpy(&k.w[0], &cell_T_[l], 4);
             std::memcpy(&k.w[1], &cell_muB_[l], 4);
@@ -929,17 +942,82 @@ void FSSW::prepare_cell_yield_inputs() {
             } else {
                 std::memset(&k.w[4], 0, kMaxVisCoeffs_*sizeof(double));
             }
-            auto it = index.find(k);
-            if (it == index.end()) {
-                const uint32_t u = static_cast<uint32_t>(state_T_.size());
-                it = index.emplace(k, u).first;
-                state_first_cell_.push_back(l);
-                state_T_.push_back(cell_T_[l]);
-                state_muB_.push_back(cell_muB_[l]);
-                state_muS_.push_back(cell_muS_[l]);
-                state_muQ_.push_back(cell_muQ_[l]);
+            return k;
+        };
+        // every thread numbers the states of a run of consecutive cells in
+        // the order of their first cell there; the runs' numberings are
+        // then joined in the runs' order, which numbers the states in the
+        // order of their first cell in the surface, as one thread would
+        cell_state_.resize(FO_length);
+#ifdef _OPENMP
+        const int n_runs_max = prepare_serial_wanted() ? 1
+                                                       : omp_get_max_threads();
+#else
+        const int n_runs_max = 1;
+#endif
+        std::vector<std::vector<Key>> run_keys(n_runs_max);
+        std::vector<std::vector<long>> run_first(n_runs_max);
+        std::vector<long> run_cell_0(n_runs_max + 1, FO_length);
+        int n_runs = 1;
+        #pragma omp parallel num_threads(n_runs_max)
+        {
+#ifdef _OPENMP
+            const int n_team = omp_get_num_threads();
+            const int r = omp_get_thread_num();
+#else
+            const int n_team = 1;
+            const int r = 0;
+#endif
+            #pragma omp single
+            n_runs = n_team;
+            const long cell_0 = FO_length*r/n_team;
+            const long cell_1 = FO_length*(r + 1)/n_team;
+            run_cell_0[r] = cell_0;
+            std::unordered_map<Key, uint32_t, KeyHash> index;
+            for (long l = cell_0; l < cell_1; l++) {
+                const Key k = key_of(l);
+                auto it = index.find(k);
+                if (it == index.end()) {
+                    const uint32_t u =
+                        static_cast<uint32_t>(run_keys[r].size());
+                    it = index.emplace(k, u).first;
+                    run_keys[r].push_back(k);
+                    run_first[r].push_back(l);
+                }
+                cell_state_[l] = it->second;
             }
-            cell_state_[l] = it->second;
+        }
+        std::vector<std::vector<uint32_t>> run_state(n_runs);
+        {
+            std::unordered_map<Key, uint32_t, KeyHash> index;
+            for (int r = 0; r < n_runs; r++) {
+                run_state[r].resize(run_keys[r].size());
+                for (size_t i = 0; i < run_keys[r].size(); i++) {
+                    auto it = index.find(run_keys[r][i]);
+                    if (it == index.end()) {
+                        const uint32_t u =
+                            static_cast<uint32_t>(state_T_.size());
+                        it = index.emplace(run_keys[r][i], u).first;
+                        const long l = run_first[r][i];
+                        state_first_cell_.push_back(l);
+                        state_T_.push_back(cell_T_[l]);
+                        state_muB_.push_back(cell_muB_[l]);
+                        state_muS_.push_back(cell_muS_[l]);
+                        state_muQ_.push_back(cell_muQ_[l]);
+                    }
+                    run_state[r][i] = it->second;
+                }
+            }
+        }
+        if (n_runs > 1) {
+            run_cell_0[n_runs] = FO_length;
+            #pragma omp parallel for schedule(static, 1) num_threads(n_runs)
+            for (int r = 0; r < n_runs; r++) {
+                const uint32_t *global = run_state[r].data();
+                for (long l = run_cell_0[r]; l < run_cell_0[r + 1]; l++) {
+                    cell_state_[l] = global[cell_state_[l]];
+                }
+            }
         }
         cellStatesReady_ = true;
     }
@@ -1636,17 +1714,21 @@ void FSSW::sample_using_dN_dxtdy_4all_particles_conventional() {
             block_yield_.resize(static_cast<size_t>(n_sp)*n_blocks);
             // every species' block yield, the species' sums interleaved cell
             // by cell (each in the cells' order: the same sums)
-            #pragma omp parallel for schedule(dynamic, 16)
-            for (long ob = 0; ob < n_blocks; ob++) {
-                switch (n_sp) {
-                    case 8: block_yields_by_state<8>(ob, n_blocks); break;
-                    case 7: block_yields_by_state<7>(ob, n_blocks); break;
-                    case 6: block_yields_by_state<6>(ob, n_blocks); break;
-                    case 5: block_yields_by_state<5>(ob, n_blocks); break;
-                    case 4: block_yields_by_state<4>(ob, n_blocks); break;
-                    case 3: block_yields_by_state<3>(ob, n_blocks); break;
-                    case 2: block_yields_by_state<2>(ob, n_blocks); break;
-                    default: block_yields_by_state<1>(ob, n_blocks); break;
+            // (a full block of eight: two species at a time in a vector,
+            // BlockYields.h; checked below against yield_by_state)
+            if (!block_yields_vectors(n_sp, n_blocks)) {
+                #pragma omp parallel for schedule(dynamic, 16)
+                for (long ob = 0; ob < n_blocks; ob++) {
+                    switch (n_sp) {
+                        case 8: block_yields_by_state<8>(ob, n_blocks); break;
+                        case 7: block_yields_by_state<7>(ob, n_blocks); break;
+                        case 6: block_yields_by_state<6>(ob, n_blocks); break;
+                        case 5: block_yields_by_state<5>(ob, n_blocks); break;
+                        case 4: block_yields_by_state<4>(ob, n_blocks); break;
+                        case 3: block_yields_by_state<3>(ob, n_blocks); break;
+                        case 2: block_yields_by_state<2>(ob, n_blocks); break;
+                        default: block_yields_by_state<1>(ob, n_blocks); break;
+                    }
                 }
             }
             for (size_t sp = 0; sp < block_species.size(); sp++) {
@@ -1730,6 +1812,76 @@ void FSSW::sample_using_dN_dxtdy_4all_particles_conventional() {
              << "sample_using_dN_dxtdy_4all_particles finished in " 
              << sw_total.takeTime() << " seconds." << endl;
     }
+}
+
+
+namespace {
+
+// ISS_BLOCK_YIELDS=loop: the block yields from the loop over yield_by_state
+bool block_yields_vectors_wanted() {
+    static const bool wanted = [] {
+        const char *e = std::getenv("ISS_BLOCK_YIELDS");
+        return !(e != nullptr && std::strcmp(e, "loop") == 0);
+    }();
+    return wanted;
+}
+
+std::atomic<bool> block_yields_vectors_differ(false);
+
+}  // namespace
+
+
+bool FSSW::block_yields_vectors(const int n_sp, const long n_blocks) {
+// block_yield_ of a block of eight species from iSS_block_yields. Up to 16
+// cell blocks spread over the surface are computed again with
+// yield_by_state: on any difference (a compiler that fused a multiply and an
+// add after all) the vector form is off for the rest of the process and the
+// caller's loop takes over. false: the caller's loop is to run.
+    if (n_sp != 8 || !stateTermsReady_ || n_blocks < 1
+            || !iSS_block_yields::available()
+            || !block_yields_vectors_wanted()
+            || block_yields_vectors_differ.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    iSS_block_yields::Terms t;
+    t.dsigma_u = cell_dsigma_u_.data();
+    t.bulkPi = cell_bulkPi_.data();
+    t.state = cell_state_.data();
+    t.block_start = block_start_.data();
+    t.n_blocks = n_blocks;
+    t.up = term_up_.data();
+    t.r0 = state_r0_.data();
+    t.bracket = state_bracket_.data();
+    t.v0 = state_v0_.data();
+    t.bulk = term_bulk_;
+    t.bulk_as_is = term_bulk_as_is_;
+    t.kind_1_21 = term_kind_1_21_;
+    t.kind_11_20 = term_kind_11_20_;
+    t.reg = term_reg_;
+    iSS_block_yields::block_yields_8(t, block_yield_.data());
+
+    const long n_check = std::min(16L, n_blocks);
+    for (long j = 0; j < n_check; j++) {
+        const long ob = j*(n_blocks/n_check);
+        for (int k = 0; k < 8; k++) {
+            double sum = 0.;
+            for (long l = block_start_[ob]; l < block_start_[ob + 1]; l++) {
+                sum += yield_by_state(k, l);
+            }
+            if (std::memcmp(&sum, &block_yield_[k*n_blocks + ob],
+                            sizeof sum) != 0) {
+                if (!block_yields_vectors_differ.exchange(true)) {
+                    messager_ << "the block yields in vectors differ from "
+                              << "yield_by_state (" << sum << " against "
+                              << block_yield_[k*n_blocks + ob]
+                              << "): the loop over yield_by_state from here";
+                    messager_.flush("warning");
+                }
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 
@@ -1957,27 +2109,126 @@ uint32_t block_coordinate(const double value, const double width) {
 
 
 void FSSW::prepare_cell_blocks() {
-    std::vector<std::pair<uint64_t, long>> keyed(FO_length);
-    for (long l = 0; l < FO_length; l++) {
-        const FO_surf_LRF &surf = FOsurf_ptr[l];
-        const uint64_t it = block_coordinate(surf.tau, corr_block_dtau_);
-        const uint64_t ie = block_coordinate(surf.eta, corr_block_deta_);
-        const uint64_t ix = block_coordinate(surf.xpt, corr_block_dx_);
-        const uint64_t iy = block_coordinate(surf.ypt, corr_block_dx_);
-        keyed[l] = {(it << 48) | (ie << 32) | (ix << 16) | iy, l};
-    }
-    // by block, and within a block in the surface's order: the cells two
-    // surfaces share keep their relative order, whatever the other adds
-    std::sort(keyed.begin(), keyed.end());
+// The cells in the order of (block, position in the surface), a block's
+// cells contiguous. The block coordinates span a small box, so the cells
+// are counted per block and put in place (a counting sort, on the threads);
+// a surface whose box is too large for that is sorted. The same order either
+// way: the cells two surfaces share keep their relative order, whatever the
+// other adds.
     block_order_.resize(FO_length);
     block_start_.clear();
     block_word_.clear();
-    for (long j = 0; j < FO_length; j++) {
-        block_order_[j] = keyed[j].second;
-        if (j == 0 || keyed[j].first != keyed[j - 1].first) {
-            block_start_.push_back(j);
-            block_word_.push_back({{static_cast<uint32_t>(keyed[j].first >> 32),
-                                    static_cast<uint32_t>(keyed[j].first)}});
+    std::vector<uint64_t> key(FO_length);
+    const uint32_t kMax = std::numeric_limits<uint32_t>::max();
+    uint32_t lo[4] = {kMax, kMax, kMax, kMax};
+    uint32_t hi[4] = {0, 0, 0, 0};
+    #pragma omp parallel
+    {
+        uint32_t t_lo[4] = {kMax, kMax, kMax, kMax};
+        uint32_t t_hi[4] = {0, 0, 0, 0};
+        #pragma omp for schedule(static) nowait
+        for (long l = 0; l < FO_length; l++) {
+            const FO_surf_LRF &surf = FOsurf_ptr[l];
+            const uint32_t c[4] = {
+                block_coordinate(surf.tau, corr_block_dtau_),
+                block_coordinate(surf.eta, corr_block_deta_),
+                block_coordinate(surf.xpt, corr_block_dx_),
+                block_coordinate(surf.ypt, corr_block_dx_)};
+            key[l] = ((static_cast<uint64_t>(c[0]) << 48)
+                      | (static_cast<uint64_t>(c[1]) << 32)
+                      | (static_cast<uint64_t>(c[2]) << 16) | c[3]);
+            for (int i = 0; i < 4; i++) {
+                t_lo[i] = std::min(t_lo[i], c[i]);
+                t_hi[i] = std::max(t_hi[i], c[i]);
+            }
+        }
+        #pragma omp critical
+        for (int i = 0; i < 4; i++) {
+            lo[i] = std::min(lo[i], t_lo[i]);
+            hi[i] = std::max(hi[i], t_hi[i]);
+        }
+    }
+    // the box of the block coordinates: block (c0, c1, c2, c3) is number
+    // ((c0 - lo0)*n1 + (c1 - lo1))*n2 ..., in the order of the keys
+    uint64_t n_box = (FO_length > 0) ? 1 : 0;
+    uint64_t n[4] = {0, 0, 0, 0};
+    const uint64_t box_max = 4*static_cast<uint64_t>(FO_length) + 65536;
+    for (int i = 0; i < 4 && n_box > 0; i++) {
+        n[i] = static_cast<uint64_t>(hi[i] - lo[i]) + 1;
+        n_box = (n_box*n[i] <= box_max) ? n_box*n[i] : 0;
+    }
+    if (n_box == 0 || prepare_serial_wanted()) {
+        std::vector<std::pair<uint64_t, long>> keyed(FO_length);
+        for (long l = 0; l < FO_length; l++) keyed[l] = {key[l], l};
+        std::sort(keyed.begin(), keyed.end());
+        for (long j = 0; j < FO_length; j++) {
+            block_order_[j] = keyed[j].second;
+            if (j == 0 || keyed[j].first != keyed[j - 1].first) {
+                block_start_.push_back(j);
+                block_word_.push_back(
+                    {{static_cast<uint32_t>(keyed[j].first >> 32),
+                      static_cast<uint32_t>(keyed[j].first)}});
+            }
+        }
+    } else {
+        std::vector<uint32_t> box(FO_length);
+        std::vector<uint32_t> count(n_box, 0);
+        #pragma omp parallel for schedule(static)
+        for (long l = 0; l < FO_length; l++) {
+            const uint64_t k = key[l];
+            const uint64_t b = (((((k >> 48) - lo[0])*n[1]
+                                  + (((k >> 32) & 0xffff) - lo[1]))*n[2]
+                                 + (((k >> 16) & 0xffff) - lo[2]))*n[3]
+                                + ((k & 0xffff) - lo[3]));
+            box[l] = static_cast<uint32_t>(b);
+            #pragma omp atomic
+            count[b]++;
+        }
+        // where each box's cells start, and the boxes with cells as blocks
+        std::vector<long> first(n_box + 1);
+        long at = 0;
+        for (uint64_t b = 0; b < n_box; b++) {
+            first[b] = at;
+            if (count[b] > 0) {
+                const uint64_t c3 = b % n[3] + lo[3];
+                const uint64_t c2 = (b/n[3]) % n[2] + lo[2];
+                const uint64_t c1 = (b/(n[3]*n[2])) % n[1] + lo[1];
+                const uint64_t c0 = b/(n[3]*n[2]*n[1]) + lo[0];
+                block_start_.push_back(at);
+                block_word_.push_back(
+                    {{static_cast<uint32_t>((c0 << 16) | c1),
+                      static_cast<uint32_t>((c2 << 16) | c3)}});
+            }
+            at += count[b];
+        }
+        first[n_box] = at;
+        // every thread takes a run of boxes holding about the same number
+        // of cells and places their cells, passing over the surface in order
+        #pragma omp parallel
+        {
+#ifdef _OPENMP
+            const int n_team = omp_get_num_threads();
+            const int i_thread = omp_get_thread_num();
+#else
+            const int n_team = 1;
+            const int i_thread = 0;
+#endif
+            const long cell_0 = FO_length*i_thread/n_team;
+            const long cell_1 = FO_length*(i_thread + 1)/n_team;
+            // the boxes whose first cell is in [cell_0, cell_1)
+            const uint32_t b0 = static_cast<uint32_t>(
+                std::lower_bound(first.begin(), first.begin() + n_box, cell_0)
+                - first.begin());
+            const uint32_t b1 = static_cast<uint32_t>(
+                std::lower_bound(first.begin(), first.begin() + n_box, cell_1)
+                - first.begin());
+            if (b1 > b0) {
+                std::vector<long> next(first.begin() + b0, first.begin() + b1);
+                for (long l = 0; l < FO_length; l++) {
+                    const uint32_t b = box[l];
+                    if (b >= b0 && b < b1) block_order_[next[b - b0]++] = l;
+                }
+            }
         }
     }
     block_start_.push_back(FO_length);
