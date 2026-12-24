@@ -476,6 +476,9 @@ class FSSW {
     std::vector<std::vector<double>> species_cdf_;
     std::vector<double> species_cdf_sum_;
     bool prepare_state_terms(const std::vector<int> &species_idx);
+    //! block_yield_ of a block of eight species two species at a time
+    //! (BlockYields.h), checked against yield_by_state; false: not done
+    bool block_yields_vectors(const int n_sp, const long n_blocks);
     //! The yield dN/(dxt dy) of species s (of the block prepare_state_terms
     //! was given) in cell l: the general loop's arithmetic, each expression
     //! with its operands and grouping (a*b*c*d is ((a*b)*c)*d; iSS builds

@@ -17,10 +17,14 @@ set (SOURCES
     FermionMomentumSampler.cpp
     MomentumSamplerBase.cpp
     FSSW.cpp
+    BlockYields.cpp
     spin_polarization.cpp
     Histogram.cpp
     Spectators.cpp
 )
+
+# the block yields must be FSSW::yield_by_state's bit for bit: no multiply fused with an add
+set_source_files_properties(BlockYields.cpp PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
 
 add_library(${lib_name} SHARED ${SOURCES})
 if (APPLE)
