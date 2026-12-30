@@ -3392,20 +3392,19 @@ int FSSW::sample_momemtum_from_a_fluid_cell(
             // accept the sample
             // now we need to boost the momentum to the lab frame
             VecD4 pLRF = {p0, px, py, pz};
-            VecD4 umu = {surf->u_tz[0], surf->u_tz[1],
-                         surf->u_tz[2], surf->u_tz[3]};
+            // (u^0 from the normalization: the floats of u_tz give
+            // u.u = 1 only to gamma^2*6e-8, off by O(1) at |eta_s| ~ 8)
+            VecD4 umu = {0., surf->u_tz[1], surf->u_tz[2], surf->u_tz[3]};
+            umu[0] = sqrt(1. + umu[1]*umu[1] + umu[2]*umu[2] + umu[3]*umu[3]);
             VecD4 pLab = {0., 0., 0., 0.};
             boost_vector_back_to_lab_frame(pLRF, pLab, umu);
 
             // assigned to the return variables
-            // if E and p^z are too close, resample one
-            double y = 0.5*log((pLab[0] + pLab[3])/(pLab[0] - pLab[3]));
-            if (!std::isnan(y) && !std::isinf(y)) {
-                pT = sqrt(pLab[1]*pLab[1] + pLab[2]*pLab[2]);
-                phi = atan2(pLab[2], pLab[1]);
-                y_minus_eta_s = y - surf->eta;
-                return(1);
-            }
+            // (asinh: no difference E - p^z, which rounds to 0 far forward)
+            pT = sqrt(pLab[1]*pLab[1] + pLab[2]*pLab[2]);
+            phi = atan2(pLab[2], pLab[1]);
+            y_minus_eta_s = asinh(pLab[3]/sqrt(mass*mass + pT*pT)) - surf->eta;
+            return(1);
         }
         tries++;
     }

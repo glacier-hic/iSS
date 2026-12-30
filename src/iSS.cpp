@@ -14,6 +14,7 @@
 #include "Histogram.h"
 
 using iSS_data::Vec4;
+using iSS_data::VecD4;
 
 iSS::iSS(std::string path, std::string table_path,
          std::string particle_table_path, std::string inputfile,
@@ -273,12 +274,14 @@ void iSS::transform_to_local_rest_frame(
         surf_LRF_i.bulkPi = surf_i.bulkPi;
         surf_LRF_i.particle_mu_PCE = surf_i.particle_mu_PCE;
         surf_LRF_i.visCoeffs = surf_i.visCoeffs;
-        float cosh_eta = cosh(surf_i.eta);
-        float sinh_eta = sinh(surf_i.eta);
-        float ut = surf_i.u0*cosh_eta + surf_i.u3*sinh_eta;
-        float uz = surf_i.u3*cosh_eta + surf_i.u0*sinh_eta;
-        float ux = surf_i.u1;
-        float uy = surf_i.u2;
+        const double cosh_eta = cosh(static_cast<double>(surf_i.eta));
+        const double sinh_eta = sinh(static_cast<double>(surf_i.eta));
+        const double ux = surf_i.u1;
+        const double uy = surf_i.u2;
+        const double u3 = surf_i.u3;
+        const double u0 = sqrt(1. + ux*ux + uy*uy + u3*u3);
+        const double ut = u0*cosh_eta + u3*sinh_eta;
+        const double uz = u3*cosh_eta + u0*sinh_eta;
         surf_LRF_i.u_tz[0] = ut;
         surf_LRF_i.u_tz[1] = ux;
         surf_LRF_i.u_tz[2] = uy;
@@ -289,12 +292,12 @@ void iSS::transform_to_local_rest_frame(
             {-uy, ux*uy/(ut + 1.), 1. + uy*uy/(ut + 1.), uy*uz/(ut + 1.)},
             {-uz, ux*uz/(ut + 1.), uy*uz/(ut + 1.), 1. + uz*uz/(ut + 1.)}
         };
-        Vec4 da_upper = {
+        VecD4 da_upper = {
             surf_i.tau*surf_i.da0*cosh_eta - surf_i.da3*sinh_eta,
             -surf_i.tau*surf_i.da1,
             -surf_i.tau*surf_i.da2,
             -surf_i.da3*cosh_eta + surf_i.tau*surf_i.da0*sinh_eta};
-        Vec4 da_LRF = {0., 0., 0., 0.};
+        VecD4 da_LRF = {0., 0., 0., 0.};
         //double udotdsimga = surf_i.tau*(
         //    surf_i.u0*surf_i.da0 + surf_i.u1*surf_i.da1 + surf_i.u2*surf_i.da2
         //    + surf_i.u3*surf_i.da3/surf_i.tau);
@@ -315,12 +318,12 @@ void iSS::transform_to_local_rest_frame(
         //     << surf_i.da_mu_LRF[0] << endl;
 
         // transform the diffusion current
-        Vec4 qmu_tz = {
+        VecD4 qmu_tz = {
             surf_i.qmu0*cosh_eta + surf_i.qmu3*sinh_eta,
             surf_i.qmu1,
             surf_i.qmu2,
             surf_i.qmu3*cosh_eta + surf_i.qmu0*sinh_eta};
-        Vec4 qmu_LRF = {0., 0., 0., 0.};
+        VecD4 qmu_LRF = {0., 0., 0., 0.};
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j < 4; j++) {
                 qmu_LRF[i] += LorentzBoost[i][j]*qmu_tz[j];
@@ -332,7 +335,7 @@ void iSS::transform_to_local_rest_frame(
         surf_LRF_i.qmuLRF_z = qmu_LRF[3];
 
         // transform the shear stress tensor
-        float pi_tz[4][4];
+        double pi_tz[4][4];
         pi_tz[0][0] = (  surf_i.pi00*cosh_eta*cosh_eta
                        + 2.*surf_i.pi03*cosh_eta*sinh_eta
                        + surf_i.pi33*sinh_eta*sinh_eta);
@@ -355,7 +358,7 @@ void iSS::transform_to_local_rest_frame(
         pi_tz[3][3] = (  surf_i.pi00*sinh_eta*sinh_eta
                        + 2.*surf_i.pi03*sinh_eta*cosh_eta
                        + surf_i.pi33*cosh_eta*cosh_eta);
-        float pi_LRF[4][4];
+        double pi_LRF[4][4];
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j < 4; j++) {
                 pi_LRF[i][j] = 0.;
