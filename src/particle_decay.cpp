@@ -513,6 +513,28 @@ double particle_decay::get_particle_mass(int POI_monval) {
     return(reso->mass);
 }
 
+//! Boosts a daughter from the mother's rest frame to the lab, with u = p/M of
+//! the mother. Not with her velocity: p/E of the floats a hadron keeps has a
+//! relative error of 6e-8, and 1 - v^2 = 1/gamma^2 is then lost from
+//! gamma ~ 1000 on (0 or negative at gamma ~ 4000: NaN momenta). In u nothing
+//! cancels. Her energy is taken on the mass shell, sqrt(M^2 + p^2).
+static void boost_from_rest_frame(const iSS_Hadron &mother, const double M,
+                                  const double E_lrf, const double px_lrf,
+                                  const double py_lrf, const double pz_lrf,
+                                  iSS_Hadron *daughter) {
+    const double ux = mother.px/M;
+    const double uy = mother.py/M;
+    const double uz = mother.pz/M;
+    const double gamma = sqrt(1. + ux*ux + uy*uy + uz*uz);
+    const double up = ux*px_lrf + uy*py_lrf + uz*pz_lrf;
+    const double factor = up/(gamma + 1.) + E_lrf;
+    daughter->E = gamma*E_lrf + up;
+    daughter->px = px_lrf + factor*ux;
+    daughter->py = py_lrf + factor*uy;
+    daughter->pz = pz_lrf + factor*uz;
+}
+
+
 //! This function perform two body decay
 bool particle_decay::perform_two_body_decay(iSS_Hadron *mother,
                                             iSS_Hadron *daughter1,
@@ -552,25 +574,10 @@ bool particle_decay::perform_two_body_decay(iSS_Hadron *mother,
     double p2_lrf_y = -p1_lrf_y;
     double p2_lrf_z = -p1_lrf_z;
     
-    // compute mother velocity
-    double vx = mother->px/mother->E;
-    double vy = mother->py/mother->E;
-    double vz = mother->pz/mother->E;
-
-    // perform the boost
-    double v2 = vx*vx + vy*vy + vz*vz;
-    double gamma = 1./sqrt(1. - v2);
-    double gamma_m_1 = gamma - 1.;
-    double vp1 = vx*p1_lrf_x + vy*p1_lrf_y + vz*p1_lrf_z;
-    double vp2 = vx*p2_lrf_x + vy*p2_lrf_y + vz*p2_lrf_z;
-    daughter1->E = gamma*(E1_lrf + vp1);
-    daughter1->px = p1_lrf_x + (gamma_m_1*vp1/v2 + gamma*E1_lrf)*vx;
-    daughter1->py = p1_lrf_y + (gamma_m_1*vp1/v2 + gamma*E1_lrf)*vy;
-    daughter1->pz = p1_lrf_z + (gamma_m_1*vp1/v2 + gamma*E1_lrf)*vz;
-    daughter2->E = gamma*(E2_lrf + vp2);
-    daughter2->px = p2_lrf_x + (gamma_m_1*vp2/v2 + gamma*E2_lrf)*vx;
-    daughter2->py = p2_lrf_y + (gamma_m_1*vp2/v2 + gamma*E2_lrf)*vy;
-    daughter2->pz = p2_lrf_z + (gamma_m_1*vp2/v2 + gamma*E2_lrf)*vz;
+    boost_from_rest_frame(*mother, M_sampled, E1_lrf, p1_lrf_x, p1_lrf_y,
+                          p1_lrf_z, daughter1);
+    boost_from_rest_frame(*mother, M_sampled, E2_lrf, p2_lrf_x, p2_lrf_y,
+                          p2_lrf_z, daughter2);
 
     double life_time = 1e10;
     if (M_width > 1e-10) {
@@ -682,38 +689,22 @@ bool particle_decay::perform_three_body_decay(iSS_Hadron *mother,
     E3_lrf = sqrt(m3*m3 + p3_lrf_x*p3_lrf_x
                   + p3_lrf_y*p3_lrf_y + p3_lrf_z*p3_lrf_z);
 
-    double vx = mother->px/mother->E;
-    double vy = mother->py/mother->E;
-    double vz = mother->pz/mother->E;
-    double v2 = vx*vx + vy*vy + vz*vz;
-    double gamma = 1./sqrt(1. - v2);
-    double gamma_m_1 = gamma - 1.;
-    double vp1 = vx*p1_lrf_x + vy*p1_lrf_y + vz*p1_lrf_z;
-    double vp2 = vx*p2_lrf_x + vy*p2_lrf_y + vz*p2_lrf_z;
-    double vp3 = vx*p3_lrf_x + vy*p3_lrf_y + vz*p3_lrf_z;
-
-    daughter1->E = gamma*(E1_lrf + vp1);
-    daughter1->px = p1_lrf_x + (gamma_m_1*vp1/v2 + gamma*E1_lrf)*vx;
-    daughter1->py = p1_lrf_y + (gamma_m_1*vp1/v2 + gamma*E1_lrf)*vy;
-    daughter1->pz = p1_lrf_z + (gamma_m_1*vp1/v2 + gamma*E1_lrf)*vz;
+    boost_from_rest_frame(*mother, M_sampled, E1_lrf, p1_lrf_x, p1_lrf_y,
+                          p1_lrf_z, daughter1);
     daughter1->t = decay_time;
     daughter1->x = decay_x;
     daughter1->y = decay_y;
     daughter1->z = decay_z;
 
-    daughter2->E = gamma*(E2_lrf + vp2);
-    daughter2->px = p2_lrf_x + (gamma_m_1*vp2/v2 + gamma*E2_lrf)*vx;
-    daughter2->py = p2_lrf_y + (gamma_m_1*vp2/v2 + gamma*E2_lrf)*vy;
-    daughter2->pz = p2_lrf_z + (gamma_m_1*vp2/v2 + gamma*E2_lrf)*vz;
+    boost_from_rest_frame(*mother, M_sampled, E2_lrf, p2_lrf_x, p2_lrf_y,
+                          p2_lrf_z, daughter2);
     daughter2->t = decay_time;
     daughter2->x = decay_x;
     daughter2->y = decay_y;
     daughter2->z = decay_z;
 
-    daughter3->E = gamma*(E3_lrf + vp3);
-    daughter3->px = p3_lrf_x + (gamma_m_1*vp3/v2 + gamma*E3_lrf)*vx;
-    daughter3->py = p3_lrf_y + (gamma_m_1*vp3/v2 + gamma*E3_lrf)*vy;
-    daughter3->pz = p3_lrf_z + (gamma_m_1*vp3/v2 + gamma*E3_lrf)*vz;
+    boost_from_rest_frame(*mother, M_sampled, E3_lrf, p3_lrf_x, p3_lrf_y,
+                          p3_lrf_z, daughter3);
     daughter3->t = decay_time;
     daughter3->x = decay_x;
     daughter3->y = decay_y;
