@@ -131,3 +131,48 @@ TEST_CASE("f2(1270) decays: the daughters always fit, as floats") {
     CHECK(dec.get_n_closed_at_pole() > 0);   // rho rho was drawn
     CHECK(dec.get_n_decay_failed() == 0);
 }
+
+
+TEST_CASE("decays of far forward mothers: finite, E and p conserved") {
+    // with the mother's velocity p/E from her floats the boost lost
+    // 1 - v^2 from gamma ~ 1000 on: NaN momenta in LHC events
+    auto ran = std::make_shared<RandomUtil::Random>(5020);
+    particle_decay dec(ran, AfterburnerType::SMASH, table_path());
+    const double M = 0.7760, pT = 0.4, mT = std::sqrt(M*M + pT*pT);
+    const double px = pT*std::cos(0.7), py = pT*std::sin(0.7);
+    for (const double y : {0., 5., 8., -8., 10., -12.}) {
+        CAPTURE(y);
+        long n_nan = 0, n_off = 0;
+        for (int i = 0; i < 20000; i++) {
+            iSS_Hadron mother{};
+            mother.pid = 113;
+            mother.mass = M;
+            // slightly different floats each time
+            const double yi = y + 1e-4*i;
+            mother.E = mT*std::cosh(yi);
+            mother.px = px;
+            mother.py = py;
+            mother.pz = mT*std::sinh(yi);
+            const int n = (i % 2 == 0) ? 2 : 3;
+            iSS_Hadron d[3] = {};
+            for (int k = 0; k < n; k++) d[k].mass = 0.138f;
+            const bool done = (n == 2)
+                ? dec.perform_two_body_decay(&mother, &d[0], &d[1])
+                : dec.perform_three_body_decay(&mother, &d[0], &d[1], &d[2]);
+            REQUIRE(done);
+            double E = 0., x = 0., yy = 0., z = 0.;
+            for (int k = 0; k < n; k++) {
+                if (!finite(d[k])) n_nan++;
+                E += d[k].E; x += d[k].px; yy += d[k].py; z += d[k].pz;
+            }
+            const double tol = 1e-6*mother.E;
+            // (negated: true for NaN too). The transverse momenta do not
+            // grow with the boost: conserved to 1e-5 GeV at any y
+            if (!(std::abs(E - mother.E) < tol && std::abs(z - mother.pz) < tol
+                  && std::abs(x - mother.px) < 1e-5
+                  && std::abs(yy - mother.py) < 1e-5)) n_off++;
+        }
+        CHECK(n_nan == 0);
+        CHECK(n_off == 0);
+    }
+}
